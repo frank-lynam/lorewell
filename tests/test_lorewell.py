@@ -354,6 +354,19 @@ class LivingTest(unittest.TestCase):
         self.assertEqual(len(self.lv.history("repo/mono-repo/build")), 2)
         self.assertEqual(self.lv.search("bazel"), [])
 
+    def test_one_fact_one_home(self):
+        fact = "Orders are never deleted, only archived, because finance must keep every record for seven years."
+        self.assertEqual(self.lv.remember("repo/shop/orders", fact), "added")
+        with self.assertRaises(hl.SameFact) as e:              # the same fact, said again under another topic
+            self.lv.remember("repo/shop/gotchas", "Note: orders are never deleted, only archived, as finance must keep "
+                                                  "every record for seven years.")
+        self.assertIn("repo/shop/orders", str(e.exception))
+        self.assertIsNone(self.lv.get("repo/shop/gotchas"))
+        self.assertEqual(self.lv.remember("repo/shop/gotchas", "Tests need a local Postgres on port 5433, or most of "
+                                                               "them skip without a word."), "added")
+        self.assertEqual(self.lv.remember("repo/shop/orders", fact + " Audits ask for them."), "updated")   # its own home
+        self.assertEqual(self.lv.remember("repo/shop/notes", fact, overlap_ok=True), "added")
+
     def test_secrets_never_get_in(self):
         self.lv.remember("env/prod", "Deploys use token=hunter2xyz and key AKIAABCDEFGHIJKLMNOP via https://u:pw@h/x"
                                      " with db_password=dbpw42")

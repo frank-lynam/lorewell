@@ -51,7 +51,7 @@ Standard library only; Python 3.9+. See README.md for the pack source format.
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 import argparse
 import base64
@@ -428,6 +428,10 @@ def find_lore(given: str | None) -> Path:
                     f"several lores here ({', '.join(h.name for h in here)}): give --lore FILE")
 
 
+class SameFact(LoreError):
+    """A fact the living lore already holds under another topic."""
+
+
 class Lore:
     def __init__(self, path: Path):
         self.path = path
@@ -798,12 +802,47 @@ class Living:
         if body is not None:
             con.execute("INSERT INTO topics_fts (topic, body) VALUES (?, ?)", (topic, body))
 
+    # One fact, one home: a sentence of 8+ words sharing this much of its words with one in another topic is the same
+    # fact said again (agents filed one change into ten topics, then spent a quarter of an hour keeping them in step)
+    SAME_FACT = 0.7
+
+    @staticmethod
+    def _sentences(body: str) -> list:
+        out = []
+        for s in re.split(r"(?<=[.!?;])\s+|\n+", body):
+            words = set(re.findall(r"[a-z0-9]+", s.lower()))
+            if len(words) >= 8:
+                out.append((s.strip(), words))
+        return out
+
+    def overlap(self, topic: str, body: str) -> dict | None:
+        """The first fact in `body` already stated in another topic: {"topic", "theirs", "ours"}, or None."""
+        mine = self._sentences(body)
+        if not mine:
+            return None
+        topic = topic_name(topic)
+        with closing(self._con()) as con:
+            rows = con.execute("SELECT topic, body FROM topics WHERE topic != ?", (topic,)).fetchall()
+        for other, text in rows:
+            for theirs, tw in self._sentences(text):
+                for ours, ow in mine:
+                    if len(ow & tw) / len(ow | tw) >= self.SAME_FACT:
+                        return {"topic": other, "theirs": theirs, "ours": ours}
+        return None
+
     def remember(self, topic: str, body: str, by: str | None = None, source: str | None = None,
-                 why: str | None = None) -> str:
-        """Add a topic, or update it (the old version to the history). Returns "added", "updated" or "unchanged"."""
+                 why: str | None = None, overlap_ok: bool = False) -> str:
+        """Add a topic, or update it (the old version to the history). Returns "added", "updated" or "unchanged".
+        A fact another topic already states is refused (SameFact), naming that topic: update it there, once, or
+        point to it ("see repo/x/build"). `overlap_ok` files it anyway."""
         topic, body = topic_name(topic), redact(body.strip())
         if not body:
             raise LoreError(f"remember what about {topic}? (to remove a topic: forget)")
+        if not overlap_ok:
+            hit = self.overlap(topic, body)
+            if hit:
+                raise SameFact(f"not filed: {topic} says what {hit['topic']} already says (\"{hit['theirs'][:160]}\"). "
+                               f"One fact, one home: update {hit['topic']} if it changed, or point to it from here")
         now = self._now()
         with closing(self._con()) as con, con:
             old = con.execute("SELECT body, by, at, source FROM topics WHERE topic = ?", (topic,)).fetchone()

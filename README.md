@@ -286,6 +286,9 @@ lorewell living FILE merge OTHER_FILE        # another machine's: newest wins, n
 - **Topics, not notes.** A topic is a name (`people/frank/preferences`, `repo/NAME/architecture`, `env/prod`) and
   what's known about it. Writing a topic again updates it; the version it replaces goes to the history, so nothing
   is lost and a bad edit is easy to undo.
+- **One fact, one home.** A write that says what another topic already says (a sentence of eight or more words,
+  most of them the same) is refused, naming that topic: update it there, or point to it. So a change is made
+  once, not chased through ten copies. (`overlap_ok=True` in Python files it anyway.)
 - **Secrets never get in.** Every write goes through a redaction floor (keys, tokens, passwords, credentials in URLs,
   long secret-looking blobs), whoever writes it.
 - **Aliases** join names that mean the same one: a person's board name, login and full name. A search for any of
