@@ -1,8 +1,8 @@
 # Working on lorewell
 
 - **Setting it up at a site** (not changing the code): follow `docs/RUNBOOK.md`.
-- **Finding your way:** `grep -n '^# ----' lorewell.py` lists its sections (format, compile, lookup, notes,
-  install, build, review, workspace, mcp, command line); the map near the top says what each holds. Keep the
+- **Finding your way:** `grep -n '^# ----' lorewell.py` lists its sections (format, compile, lookup, stores,
+  notes, living, log, install, build, review, workspace, mcp, command line); the map near the top says what each holds. Keep the
   map in step.
 - **One file, standard library only:** `lorewell.py`, Python 3.9+ (no `match`, no `X | Y` outside
   annotations, no f-string quote nesting from 3.12). The same file is copied into every installed skill as
@@ -15,6 +15,9 @@
   rebuilt from their pack source, never converted. No migration code.
 - **A lore is read-only at lookup time.** What agents learn goes in the notes file beside it
   (`NAME.notes.db`), which a reinstall or rebuild never touches.
+- **Files agents keep (notes, living lores, logs) are Stores:** one base for opening, schema, owner-only mode and
+  redaction. A new kind builds on it; it doesn't get its own copy. A log is append-only (the database refuses
+  changes), and its `query` stays read-only (`mode=ro` and an authorizer that allows only reading).
 - **Output is bounded.** Every lookup command prints a short, paged answer; nothing dumps a whole table.
 - **build never runs an operation.** For `--tool`, only help requests run (`safe_help` decides, in plain
   code, never the model), always without stdin. Keep it that way.

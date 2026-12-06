@@ -298,6 +298,41 @@ lorewell living FILE merge OTHER_FILE        # another machine's: newest wins, n
 - From Python: `lorewell.Living(path)` with `remember`, `forget`, `get`, `topics`, `search`, `recall`, `history`,
   `alias`, `names_of`, `stale`, `backup` (a consistent copy, safe while others write) and `merge`.
 
+## Logs: everything kept, found when it's wanted
+
+A living lore holds what's been distilled; a **log** keeps what happened. Every event (a message, a tool call, its
+output, anything an agent or its harness records) goes in as it was, and stays: nothing is summarised on the way in,
+because a summary throws away exactly the detail a later question turns on. When the agent needs something, it
+searches the log, reads the stretch it found word for word, or asks it in SQL. The better the model, the better
+that works; and nothing has to guess at writing time what will matter later.
+
+```
+lorewell log FILE append user "move the billing jobs to the new cluster" --session s1 --agent ana
+lorewell log FILE import context-*.jsonl --agent ana   # conversations (JSON lines of messages) into the log
+lorewell log FILE search billing cron --since 2026-11-01      # ranked events, with snippets
+lorewell log FILE read 4182 --around        # what led up to event 4182 and what came of it, verbatim
+lorewell log FILE query "SELECT kind, COUNT(*) FROM events WHERE session = 's1' GROUP BY kind"
+lorewell log FILE describe                  # events, sessions, time span, kinds, agents, columns
+lorewell log FILE sessions                  # latest first, each with how it opened
+```
+
+- **Append-only, for real.** Events can't be changed or taken out: the database refuses (triggers), whoever asks.
+  Each event has a `seq`, a time, its session and agent, its `kind` and `who`, its `text` and any JSON `data`.
+- **Indexed as it's written.** Full-text search is kept in step by the write itself, so there's no indexing job to
+  run. The `sessions` view (each session's span, size and opening message) is SQL, worked out when it's asked for.
+- **SQL, read-only.** `query` opens the log read-only and refuses anything but reading (no writes, no `ATTACH`, no
+  `PRAGMA`), and returns at most `-n` rows. Every other command is bounded too.
+- **Secrets never get in.** Every event goes through the same redaction floor as notes and living lores; an event's
+  text is kept up to 200,000 characters (a command that printed more keeps its start).
+- **Only its owner reads it** (mode 600), like every file lorewell writes for agents.
+- **Distilled facts can point back.** A living lore topic's `--source` can name where it came from (`log FILE#4182`),
+  so a fact that looks stale can be checked against what was actually said.
+- From Python: `lorewell.Log(path)` with `append`, `extend`, `import_messages`, `search`, `read`, `around`, `query`,
+  `describe` and `sessions`.
+
+Notes, living lores and logs are the three kinds of file agents keep, and they share one base (`Store`): created
+when first written, its schema made once, owner-only, every write redacted.
+
 ## Tests
 
 ```sh

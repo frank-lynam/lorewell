@@ -51,7 +51,7 @@ Standard library only; Python 3.9+. See README.md for the pack source format.
 
 from __future__ import annotations
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 import argparse
 import base64
@@ -81,8 +81,10 @@ from pathlib import Path
 #   format        the lore's schema, the pack source files, reading and checking them
 #   compile       pack source -> .lore.db (running the examples through the pack's check command)
 #   lookup        the commands an agent uses: info, cheatsheet, toc, search, symbol, show, examples, tools, tool
+#   stores        the writable files agents keep (notes, living lores, logs): the base they share, the redaction floor
 #   notes         what agents learn, in a notes file beside the lore (never inside it)
 #   living        a lore agents write as they learn: topics updated in place, history, aliases, recall, merge
+#   log           an agent's event log: every event kept verbatim, searched and queried when it's wanted
 #   install       the skill folder any skill-reading agent uses: SKILL.md, lore.py, the lore
 #   build         any documentation -> a pack source, with a model: gather, chunk, distill, verify, finish
 #   review        a local web page to review a built pack source, entry by entry, beside the source it cites
@@ -503,11 +505,23 @@ def cmd_toc(lore: Lore, args) -> str:
     return "\n".join(out) or "(no sections)"
 
 
-def fts_query(text: str, op: str) -> str:
-    """The user's words as an FTS5 query: each one quoted (so punctuation can't break the syntax) and matched as a
-    prefix (identifiers are whole tokens), joined with AND or OR."""
-    words = re.findall(r"[\w@$]+", text)
-    return f" {op} ".join('"' + w.replace('"', "") + '"*' for w in words)   # a prefix: "group" finds group_by
+def fts_term(x: str) -> str:
+    """One word as a quoted prefix match ("group" finds group_by: identifiers are whole tokens), or a several-word
+    name as a phrase; quoted, so punctuation can't break FTS5's syntax. "" for no words."""
+    ws = re.findall(r"[\w@$]+", x)
+    return f'"{ws[0]}"*' if len(ws) == 1 else ('"' + " ".join(ws) + '"' if ws else "")
+
+
+def fts_query(words, op: str) -> str:
+    """An FTS5 query, every lookup's: text (each word a term), or groups of alternatives (a name and its aliases:
+    any of a group matches), the words or groups joined with AND or OR."""
+    groups = [[w] for w in re.findall(r"[\w@$]+", words)] if isinstance(words, str) else words
+    parts = []
+    for g in groups:
+        alts = [t for t in (fts_term(x) for x in g) if t]
+        if alts:
+            parts.append(alts[0] if len(alts) == 1 else "(" + " OR ".join(alts) + ")")
+    return f" {op} ".join(parts)
 
 
 def cmd_search(lore: Lore, args) -> str:
@@ -663,41 +677,90 @@ def cmd_tool(lore: Lore, args) -> str:
     return page("\n\n".join(x for x in out if x), args.from_, PAGE_LINES * 2, f"tool {name}")
 
 
+# ---- stores: the writable files agents keep (notes, living lores, logs): what they share
+
+# Never written to a store, whoever writes: keys, tokens, passwords, credentials in URLs, long secret-looking blobs
+REDACT = [
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "<redacted key>"),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "<redacted>"),                                 # AWS access key ids
+    (r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}", "<redacted>"),                              # API keys (sk-...)
+    (r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}", "<redacted>"),
+    (r"\bxox[abprs]-[A-Za-z0-9-]{10,}", "<redacted>"),                                 # Slack tokens
+    (r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}", "<redacted>"),                          # JWTs
+    (r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{8,}", r"\1 <redacted>"),                     # Authorization: Bearer ...
+    (r"(?i)(\b[\w.-]*?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|"
+     r"aws_secret_access_key|authorization))([\"']?\s*[:=]\s*[\"']?)(?!<redacted)[^\s&\"',;]+", r"\1\2<redacted>"),
+    (r"(://[^/\s:@]+):[^/\s@]+@", r"\1:<redacted>@"),                                 # user:pass@ in URLs
+    (r"(?<![\w/+=])(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[0-9])[A-Za-z0-9+/]{40,}={0,2}"
+     r"(?![\w/+=])", "<redacted blob>"),  # long base64 (keys, tokens): mixed case and digits, so not hashes or paths
+]
+_REDACT = [(re.compile(p, re.S), r) for p, r in REDACT]
+
+
+def redact(text: str) -> str:
+    for p, r in _REDACT:
+        text = p.sub(r, text)
+    return text
+
+
+class Store:
+    """A writable SQLite file agents keep beside or apart from the lores (notes, a living lore, a log): opened where
+    it's asked for, created when first written (its SCHEMA run once, not on every call: CREATE ... IF NOT EXISTS is
+    still a write, and reads shouldn't queue behind other writers for it), safe for several writers at once (SQLite's
+    locking). What's written goes through `redact` first; that's each writer's job, in one line."""
+    SCHEMA, MARK = "", ""                     # its tables, and one of them, whose presence says the schema's there
+
+    def __init__(self, path):
+        self.path = Path(path).expanduser()
+
+    def _con(self, create: bool = True):
+        """A connection; None when the file isn't there and `create` is off (reading a store nobody's written)."""
+        if not create and not self.path.exists():
+            return None
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        new = not self.path.exists()
+        con = sqlite3.connect(self.path, timeout=30)
+        if new:
+            os.chmod(self.path, 0o600)        # what agents keep is theirs and their people's: only its owner reads it
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (self.MARK,)).fetchone():
+            con.executescript(self.SCHEMA)
+        return con
+
+    @staticmethod
+    def _now() -> str:
+        return time.strftime("%Y-%m-%d %H:%M")
+
+    def backup(self, dest) -> Path:
+        """A consistent copy (SQLite's backup, safe while others write) at `dest`."""
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._con()) as src, closing(sqlite3.connect(dest)) as out:
+            src.backup(out)
+        return dest
+
+
 # ---- notes: what agents learn, in a notes file beside the lore (never inside it)
 
 def notes_path(lore_path: Path) -> Path:
     return Path(os.environ.get("LORE_NOTES") or str(lore_path).replace(".lore.db", "") + ".notes.db")
 
 
-class Notes:
-    """Notes live apart from the lore, so a rebuilt or reinstalled lore keeps what agents learned. Opened (and
-    created) only when written to."""
-
-    def __init__(self, path: Path):
-        self.path = path
-
-    def _con(self, write=False):
-        if not write and not self.path.exists():
-            return None
-        con = sqlite3.connect(self.path, timeout=10)
-        con.executescript(NOTES_SCHEMA)
-        return con
+class Notes(Store):
+    """Notes live apart from the lore, so a rebuilt or reinstalled lore keeps what agents learned. Created only when
+    written to."""
+    SCHEMA, MARK = NOTES_SCHEMA, "notes"
 
     def add(self, text: str, ref: str | None, by: str | None) -> int:
-        con = self._con(write=True)
-        cur = con.execute("INSERT INTO notes (at, by, ref, text) VALUES (?,?,?,?)",
-                          (time.strftime("%Y-%m-%d %H:%M"), by, ref, text))
-        con.commit()
-        con.close()
+        with closing(self._con()) as con, con:
+            cur = con.execute("INSERT INTO notes (at, by, ref, text) VALUES (?,?,?,?)", (self._now(), by, ref, redact(text)))
         return cur.lastrowid
 
     def all(self) -> list:
-        con = self._con()
+        con = self._con(create=False)
         if not con:
             return []
-        rows = con.execute("SELECT id, at, by, ref, text FROM notes ORDER BY id").fetchall()
-        con.close()
-        return rows
+        with closing(con):
+            return con.execute("SELECT id, at, by, ref, text FROM notes ORDER BY id").fetchall()
 
     def on(self, ref: str) -> list[str]:
         return [t for _, _, _, r, t in self.all() if r == ref]
@@ -736,32 +799,10 @@ CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, topic TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS aliases (alias TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS topics_fts USING fts5(topic, body, tokenize = "unicode61 tokenchars '_@$'");
 """
-# Never written to a living lore, whoever writes: keys, tokens, passwords, credentials in URLs, long secret-looking blobs
-REDACT = [
-    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "<redacted key>"),
-    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "<redacted>"),                                 # AWS access key ids
-    (r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}", "<redacted>"),                              # API keys (sk-...)
-    (r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}", "<redacted>"),
-    (r"\bxox[abprs]-[A-Za-z0-9-]{10,}", "<redacted>"),                                 # Slack tokens
-    (r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}", "<redacted>"),                          # JWTs
-    (r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{8,}", r"\1 <redacted>"),                     # Authorization: Bearer ...
-    (r"(?i)(\b[\w.-]*?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|"
-     r"aws_secret_access_key|authorization))([\"']?\s*[:=]\s*[\"']?)(?!<redacted)[^\s&\"',;]+", r"\1\2<redacted>"),
-    (r"(://[^/\s:@]+):[^/\s@]+@", r"\1:<redacted>@"),                                 # user:pass@ in URLs
-    (r"(?<![\w/+=])(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[0-9])[A-Za-z0-9+/]{40,}={0,2}"
-     r"(?![\w/+=])", "<redacted blob>"),  # long base64 (keys, tokens): mixed case and digits, so not hashes or paths
-]
-_REDACT = [(re.compile(p, re.S), r) for p, r in REDACT]
 STOPWORDS = set("""a an and are as at be but by can could did do does doing for from had has have how i if in into is
 it its just let like me my no not now of on or our out please so some than that the their them then there these they
 this to too up us was we were what when where which who why will with would yes yeah you your ok okay go do done sure
 thing things get got make made want need really also any all one two""".split())
-
-
-def redact(text: str) -> str:
-    for p, r in _REDACT:
-        text = p.sub(r, text)
-    return text
 
 
 def topic_name(topic: str) -> str:
@@ -774,27 +815,12 @@ def topic_name(topic: str) -> str:
     return name
 
 
-class Living:
+class Living(Store):
     """A living lore: one SQLite file of topics that agents add to and correct as they learn. A topic written again
     is updated, not duplicated; the version it replaces goes to the history (nothing is lost, and a bad edit is
     easy to undo). Aliases join names that mean the same one (a board name and a login name). Every write goes
     through `redact`. Safe for several writers at once (SQLite's locking; one topic per statement)."""
-
-    def __init__(self, path):
-        self.path = Path(path).expanduser()
-
-    def _con(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(self.path, timeout=30)
-        # The schema once, not on every call: CREATE ... IF NOT EXISTS is still a write (a lock and a disk sync), and
-        # reads shouldn't queue behind other writers for it
-        if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'topics'").fetchone():
-            con.executescript(LIVING_SCHEMA)
-        return con
-
-    @staticmethod
-    def _now() -> str:
-        return time.strftime("%Y-%m-%d %H:%M")
+    SCHEMA, MARK = LIVING_SCHEMA, "topics"
 
     @staticmethod
     def _index(con, topic: str, body: str | None) -> None:
@@ -930,21 +956,10 @@ class Living:
         return out
 
     # --- finding things
-    @staticmethod
-    def _term(x: str) -> str:
-        """One word as a prefix match, or a several-word name as a phrase."""
-        ws = re.findall(r"[\w@$]+", x)
-        return f'"{ws[0]}"*' if len(ws) == 1 else '"' + " ".join(ws) + '"'
-
     def _query(self, words: list[str], op: str) -> str:
         """An FTS5 query: each word with its aliases as one group (looking up Frank also finds what's filed under
         flynam), the groups joined with AND or OR."""
-        groups = []
-        for w in words:
-            alts = [self._term(x) for x in self.names_of(w) if re.search(r"[\w@$]", x)]
-            if alts:
-                groups.append(alts[0] if len(alts) == 1 else "(" + " OR ".join(alts) + ")")
-        return f" {op} ".join(groups)
+        return fts_query([self.names_of(w) for w in words], op)
 
     def _phrases(self, text: str) -> tuple[list[str], str]:
         """Several-word aliases in `text` ("linium f"), as their canonical names, and the text without them."""
@@ -1001,15 +1016,7 @@ class Living:
         scored.sort(key=lambda s: -s[0])
         return [{"topic": t, "body": b, "score": s} for s, t, b in scored[:n]]
 
-    # --- moving: a consistent copy, and merging another living lore in
-    def backup(self, dest) -> Path:
-        """A consistent copy (SQLite's backup, safe while others write) at `dest`."""
-        dest = Path(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._con()) as src, closing(sqlite3.connect(dest)) as out:
-            src.backup(out)
-        return dest
-
+    # --- moving: merging another living lore in (a consistent copy: Store.backup)
     def merge(self, other) -> dict:
         """Bring another living lore in (one from another machine): topics only it has are added; for a topic both
         have, the newer wins and the other goes to the history; its history and aliases are added. Nothing is lost."""
@@ -1101,6 +1108,248 @@ def cmd_living(args) -> str:
 def clip_line(text: str, n: int = 90) -> str:
     one = " ".join(text.split())
     return one if len(one) <= n else one[:n - 3] + "..."
+
+
+# ---- log: an agent's event log: every event kept verbatim, searched and queried when it's wanted
+# Memory that summarises as it goes loses what a later question needs; a strong model searching everything that
+# happened, verbatim, finds it. So a log keeps every event as it was (append-only: nothing's changed or taken out),
+# indexed as it's written (no indexing job), and the agent searches it, reads stretches of it and queries it in SQL.
+# What's distilled from it (a living lore's topics) is a cache over it, and can point back to it by seq.
+
+LOG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, session TEXT, agent TEXT,
+                                   kind TEXT NOT NULL, who TEXT, text TEXT NOT NULL DEFAULT '', data TEXT);
+CREATE INDEX IF NOT EXISTS events_by_session ON events (session, seq);
+CREATE INDEX IF NOT EXISTS events_by_time ON events (at);
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, kind, who, content = 'events', content_rowid = 'seq',
+                                                          tokenize = "unicode61 tokenchars '_@$'");
+CREATE TRIGGER IF NOT EXISTS events_indexed AFTER INSERT ON events BEGIN
+    INSERT INTO events_fts (rowid, text, kind, who) VALUES (new.seq, new.text, new.kind, new.who); END;
+CREATE TRIGGER IF NOT EXISTS events_unchanged BEFORE UPDATE ON events BEGIN
+    SELECT RAISE(ABORT, 'a log is append-only: events are never changed'); END;
+CREATE TRIGGER IF NOT EXISTS events_kept BEFORE DELETE ON events BEGIN
+    SELECT RAISE(ABORT, 'a log is append-only: events are never taken out'); END;
+CREATE VIEW IF NOT EXISTS sessions AS
+    SELECT session, MAX(agent) AS agent, MIN(at) AS first, MAX(at) AS last, COUNT(*) AS events,
+           MIN(seq) AS from_seq, MAX(seq) AS to_seq,
+           (SELECT substr(f.text, 1, 160) FROM events f WHERE f.session IS e.session AND f.kind = 'user'
+            ORDER BY f.seq LIMIT 1) AS opening
+    FROM events e GROUP BY session;
+"""
+LOG_EVENT_MAX = 200000            # characters kept of one event's text (a command that printed 50 MB keeps its first 200k)
+LOG_FIELDS = ("seq", "at", "session", "agent", "kind", "who", "text", "data")
+
+
+class Log(Store):
+    """An event log (see the section's note): every event (a message, a tool call, its result, anything an agent or
+    its harness says happened) appended as it was, with when, which session and agent, its kind and who, and any
+    JSON `data`. Found again with `search` (ranked snippets), `read` (a stretch, verbatim), `query` (read-only SQL
+    over `events` and the `sessions` view), `describe` and `sessions`. Every event goes through `redact`."""
+    SCHEMA, MARK = LOG_SCHEMA, "events"
+
+    @staticmethod
+    def _stamp() -> str:
+        return time.strftime("%Y-%m-%d %H:%M:%S")
+
+    @staticmethod
+    def _row(e: dict) -> tuple:
+        text = redact(str(e.get("text") or ""))
+        if len(text) > LOG_EVENT_MAX:
+            text = text[:LOG_EVENT_MAX] + f"\n[... {len(text) - LOG_EVENT_MAX} more characters not kept]"
+        data = e.get("data")
+        if data is not None and not isinstance(data, str):
+            data = json.dumps(data, ensure_ascii=False)
+        return (e.get("at") or Log._stamp(), e.get("session"), e.get("agent"), str(e.get("kind") or "event"),
+                e.get("who"), text, redact(data) if data else None)
+
+    def append(self, kind: str, text: str = "", **e) -> int:
+        """One event; its seq. Keywords: session, agent, who, data (JSON, or a string), at (default now)."""
+        with closing(self._con()) as con, con:
+            return con.execute("INSERT INTO events (at, session, agent, kind, who, text, data) VALUES (?,?,?,?,?,?,?)",
+                               self._row({**e, "kind": kind, "text": text})).lastrowid
+
+    def extend(self, events) -> int:
+        """Many events (dicts with kind, text and the rest), in one transaction; how many."""
+        rows = [self._row(e) for e in events]
+        with closing(self._con()) as con, con:
+            con.executemany("INSERT INTO events (at, session, agent, kind, who, text, data) VALUES (?,?,?,?,?,?,?)", rows)
+        return len(rows)
+
+    def _where(self, session=None, kinds=None, since=None, until=None) -> tuple[str, list]:
+        sql, args = [], []
+        for col, op, v in (("session", "IS", session), ("at", ">=", since), ("at", "<=", until)):
+            if v:
+                sql.append(f"e.{col} {op} ?")
+                args.append(v)
+        if kinds:
+            sql.append(f"e.kind IN ({','.join('?' * len(kinds))})")
+            args += list(kinds)
+        return "".join(" AND " + x for x in sql), args
+
+    def search(self, query: str, n: int = 10, session=None, kinds=None, since=None, until=None) -> list[dict]:
+        """Ranked events for `query` (every word first; any word if that finds nothing), newest first among equals,
+        each with a snippet; filtered by session, kinds, and a time range (since / until: "2026-12-01", "... 14:00")."""
+        con = self._con(create=False)
+        if not con:
+            return []
+        where, args = self._where(session, kinds, since, until)
+        with closing(con):
+            for op in ("AND", "OR"):
+                q = fts_query(query, op)
+                if not q:
+                    return []
+                rows = con.execute(
+                    "SELECT e.seq, e.at, e.session, e.agent, e.kind, e.who, snippet(events_fts, 0, '[', ']', ' ... ', 18) "
+                    f"FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ?{where} "
+                    "ORDER BY bm25(events_fts, 1.0, 0.5, 0.5), e.seq DESC LIMIT ?", [q, *args, n]).fetchall()
+                if rows:
+                    break
+        return [dict(zip(("seq", "at", "session", "agent", "kind", "who", "snippet"), r)) for r in rows]
+
+    def read(self, start: int, end: int | None = None, session=None, n: int = 40) -> list[dict]:
+        """Events from seq `start` to `end` (at most `n`; default the next `n`), verbatim; only `session`'s, if given."""
+        con = self._con(create=False)
+        if not con:
+            return []
+        end = end if end is not None else start + n - 1
+        where, args = self._where(session)
+        with closing(con):
+            rows = con.execute(f"SELECT {', '.join('e.' + f for f in LOG_FIELDS)} FROM events e "
+                               f"WHERE e.seq BETWEEN ? AND ?{where} ORDER BY e.seq LIMIT ?", [start, end, *args, n]).fetchall()
+        return [dict(zip(LOG_FIELDS, r)) for r in rows]
+
+    def around(self, seq: int, before: int = 3, after: int = 8) -> list[dict]:
+        """An event with the `before` events that led up to it and the `after` that came of it, in its session."""
+        con = self._con(create=False)
+        if not con:
+            return []
+        cols = ", ".join(LOG_FIELDS)
+        with closing(con):
+            hit = con.execute("SELECT session FROM events WHERE seq = ?", (seq,)).fetchone()
+            if not hit:
+                return []
+            up = con.execute(f"SELECT {cols} FROM events WHERE session IS ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                             (hit[0], seq, before)).fetchall()
+            down = con.execute(f"SELECT {cols} FROM events WHERE session IS ? AND seq >= ? ORDER BY seq LIMIT ?",
+                               (hit[0], seq, after + 1)).fetchall()
+        return [dict(zip(LOG_FIELDS, r)) for r in list(reversed(up)) + down]
+
+    def query(self, sql: str, n: int = 50) -> tuple[list[str], list[tuple], bool]:
+        """Read-only SQL over `events` (seq, at, session, agent, kind, who, text, data) and the `sessions` view:
+        (columns, at most `n` rows, whether there were more). Opened read-only, and anything but reading is refused."""
+        if not self.path.exists():
+            return [], [], False
+        con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=30)
+        allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
+        con.set_authorizer(lambda action, *_: sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY)
+        try:
+            with closing(con):
+                cur = con.execute(sql)
+                rows = cur.fetchmany(n + 1)
+                cols = [d[0] for d in cur.description or []]
+        except sqlite3.DatabaseError as e:
+            raise LoreError(f"query: {e} (read-only SQL over events: seq, at, session, agent, kind, who, text, data; "
+                            "and the sessions view)") from None
+        return cols, rows[:n], len(rows) > n
+
+    def describe(self) -> dict:
+        """What's in the log: how many events and sessions, from when to when, its kinds and agents (with counts), and
+        its columns."""
+        con = self._con(create=False)
+        if not con:
+            return {"events": 0}
+        with closing(con):
+            total, first, last = con.execute("SELECT COUNT(*), MIN(at), MAX(at) FROM events").fetchone()
+            kinds = con.execute("SELECT kind, COUNT(*) FROM events GROUP BY kind ORDER BY 2 DESC").fetchall()
+            agents = con.execute("SELECT agent, COUNT(*) FROM events GROUP BY agent ORDER BY 2 DESC").fetchall()
+            sessions = con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        return {"events": total, "first": first, "last": last, "sessions": sessions, "kinds": kinds, "agents": agents,
+                "columns": list(LOG_FIELDS)}
+
+    def sessions(self, n: int = 20, since=None) -> list[dict]:
+        """The sessions, latest first: each with its agent, first and last event, how many, its seq range and how it
+        opened (its first user message)."""
+        con = self._con(create=False)
+        if not con:
+            return []
+        with closing(con):
+            rows = con.execute("SELECT session, agent, first, last, events, from_seq, to_seq, opening FROM sessions "
+                               "WHERE last >= ? ORDER BY last DESC LIMIT ?", (since or "", n)).fetchall()
+        return [dict(zip(("session", "agent", "first", "last", "events", "from_seq", "to_seq", "opening"), r)) for r in rows]
+
+    def import_messages(self, path, session: str | None = None, agent: str | None = None, at: str | None = None) -> int:
+        """A conversation file into the log: JSON lines of messages in the common shape ({"role", "content"}: text,
+        or blocks of text, tool_use and tool_result), as events of kind user, assistant, tool_call and tool_result.
+        System lines are left out. `session` defaults to the file's name, `at` to its time."""
+        path = Path(path).expanduser()
+        at = at or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime))
+        base = {"session": session or path.stem, "agent": agent, "at": at}
+        events = []
+        for m in read_jsonl(path):
+            role = m.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            blocks = m.get("content") if isinstance(m.get("content"), list) else [{"type": "text", "text": str(m.get("content") or "")}]
+            for b in blocks:
+                t = b.get("type")
+                if t == "text" and (b.get("text") or "").strip():
+                    events.append({**base, "kind": role, "text": b["text"]})
+                elif t == "tool_use":
+                    inp = b.get("input") or {}
+                    events.append({**base, "kind": "tool_call", "who": b.get("name"),
+                                   "text": inp.get("command") if isinstance(inp.get("command"), str) else json.dumps(inp, ensure_ascii=False),
+                                   "data": {"id": b.get("id"), "input": inp}})
+                elif t == "tool_result":
+                    c = b.get("content")
+                    text = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+                    events.append({**base, "kind": "tool_result", "text": text,
+                                   "data": {"id": b.get("tool_use_id"), "error": bool(b.get("is_error"))}})
+        return self.extend(events)
+
+
+def log_line(e: dict, width: int | None = 300) -> str:
+    """One event for people (and agents) to read: #seq time [session] kind who: text (clipped to `width`, or whole)."""
+    text = e.get("text") if "text" in e else e.get("snippet", "")
+    text = text if width is None else clip_line(text, width)
+    return (f"#{e['seq']} {e['at']} [{e.get('session') or '-'}] {e['kind']}{' ' + e['who'] if e.get('who') else ''}: "
+            f"{text}")
+
+
+def cmd_log(args) -> str:
+    """lorewell log PATH ...: write to and find things in an event log from the command line. Output is bounded."""
+    lg, a = Log(args.path), args
+    if a.gcmd == "append":
+        text = sys.stdin.read() if a.text == ["-"] else " ".join(a.text)
+        return f"#{lg.append(a.kind, text, session=a.session, agent=a.agent, who=a.who)}"
+    if a.gcmd == "import":
+        return "\n".join(f"{f}: {lg.import_messages(f, session=a.session, agent=a.agent)} events" for f in a.files)
+    if a.gcmd == "search":
+        hits = lg.search(" ".join(a.query), a.n, session=a.session, kinds=a.kind, since=a.since, until=a.until)
+        return "\n".join(log_line(h) for h in hits) or f"nothing for {' '.join(a.query)!r}"
+    if a.gcmd == "read":
+        rows = lg.around(a.start) if a.around else lg.read(a.start, a.end, session=a.session, n=a.n)
+        return "\n\n".join(log_line(e, None if a.full else 2000) for e in rows) or "no events there"
+    if a.gcmd == "query":
+        cols, rows, more = lg.query(" ".join(a.sql), a.n)
+        cell = lambda v: clip_line(str(v), 200) if v is not None else ""
+        return "\n".join([" | ".join(cols)] + [" | ".join(cell(v) for v in r) for r in rows]
+                         + ([f"(more rows: LIMIT, or -n {a.n * 2})"] if more else [])) if cols else "no log yet"
+    if a.gcmd == "describe":
+        d = lg.describe()
+        if not d["events"]:
+            return "no events yet"
+        kinds = ", ".join("%s %d" % (k, c) for k, c in d["kinds"])
+        agents = ", ".join("%s %d" % (k or "-", c) for k, c in d["agents"])
+        return (f"{d['events']} events in {d['sessions']} sessions, {d['first']} to {d['last']}\n"
+                f"kinds: {kinds}\nagents: {agents}\n"
+                f"columns (events): {', '.join(d['columns'])}; and the sessions view: session, agent, first, last, events, "
+                "from_seq, to_seq, opening")
+    if a.gcmd == "sessions":
+        rows = lg.sessions(a.n, a.since)
+        return "\n".join(f"{r['session'] or '-'} ({r['agent'] or '-'}): {r['first']} to {r['last']}, {r['events']} events, "
+                         f"#{r['from_seq']}-#{r['to_seq']}" + (f"\n    {clip_line(r['opening'], 140)}" if r["opening"] else "")
+                         for r in rows) or "no sessions yet"
+    raise LoreError("log PATH append|import|search|read|query|describe|sessions")
 
 
 # ---- install: the skill folder any skill-reading agent uses (hobkin, Claude Code): SKILL.md, lore.py, the lore
@@ -2884,6 +3133,34 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("days", type=float, nargs="?", default=90)
     x = lsub.add_parser("merge", help="bring another living lore in (newest wins, nothing lost)")
     x.add_argument("other")
+    lg = sub.add_parser("log", help="an event log (everything kept verbatim): append, search, read, query, ...")
+    lg.add_argument("path", help="the log's file (created when first written)")
+    gsub = lg.add_subparsers(dest="gcmd", required=True)
+    x = gsub.add_parser("append", help="add one event (TEXT, or - for stdin)")
+    x.add_argument("kind", help="what kind of event: user, assistant, tool_call, tool_result, note, ...")
+    x.add_argument("text", nargs="+")
+    x.add_argument("--session"); x.add_argument("--agent"); x.add_argument("--who")
+    x = gsub.add_parser("import", help="conversation files (JSON lines of messages) into the log")
+    x.add_argument("files", nargs="+")
+    x.add_argument("--session", help="default: each file's name"); x.add_argument("--agent")
+    x = gsub.add_parser("search", help="ranked events, with snippets")
+    x.add_argument("query", nargs="+")
+    x.add_argument("-n", type=int, default=10)
+    x.add_argument("--session"); x.add_argument("--kind", action="append", help="this kind only (repeatable)")
+    x.add_argument("--since", help="from this time on (2026-12-01, or 2026-12-01 14:00)"); x.add_argument("--until")
+    x = gsub.add_parser("read", help="events from SEQ (to END), verbatim; --around: what led up to it and came of it")
+    x.add_argument("start", type=int)
+    x.add_argument("end", type=int, nargs="?")
+    x.add_argument("-n", type=int, default=20)
+    x.add_argument("--session"); x.add_argument("--around", action="store_true")
+    x.add_argument("--full", action="store_true", help="every event whole (else each clipped at 2,000 characters)")
+    x = gsub.add_parser("query", help="read-only SQL over events and the sessions view")
+    x.add_argument("sql", nargs="+")
+    x.add_argument("-n", type=int, default=50)
+    x = gsub.add_parser("describe", help="what's in it: events, sessions, time span, kinds, agents, columns")
+    x = gsub.add_parser("sessions", help="the sessions, latest first")
+    x.add_argument("-n", type=int, default=20)
+    x.add_argument("--since")
     return HelpFormat.everywhere(ap)
 
 
@@ -2999,6 +3276,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "living":
             print(cmd_living(args))
+            return 0
+        if args.cmd == "log":
+            print(cmd_log(args))
             return 0
         if args.cmd in LOOKUPS:
             print(LOOKUPS[args.cmd](Lore(find_lore(args.lore)), args))
