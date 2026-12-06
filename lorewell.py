@@ -51,7 +51,7 @@ Standard library only; Python 3.9+. See README.md for the pack source format.
 
 from __future__ import annotations
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 import argparse
 import base64
@@ -75,6 +75,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 # ---- map: `grep -n '^# ----' lorewell.py` lists these sections.
@@ -703,6 +704,17 @@ def redact(text: str) -> str:
     return text
 
 
+def redact_json(v):
+    """A JSON value with every string in it redacted, keys and all: still valid JSON, unlike redacting its text."""
+    if isinstance(v, str):
+        return redact(v)
+    if isinstance(v, dict):
+        return {redact(str(k)): redact_json(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [redact_json(x) for x in v]
+    return v
+
+
 class Store:
     """A writable SQLite file agents keep beside or apart from the lores (notes, a living lore, a log): opened where
     it's asked for, created when first written (its SCHEMA run once, not on every call: CREATE ... IF NOT EXISTS is
@@ -1118,7 +1130,11 @@ def clip_line(text: str, n: int = 90) -> str:
 
 LOG_SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, session TEXT, agent TEXT,
-                                   kind TEXT NOT NULL, who TEXT, text TEXT NOT NULL DEFAULT '', data TEXT);
+                                   kind TEXT NOT NULL, who TEXT, text TEXT NOT NULL DEFAULT '', data TEXT,
+                                   source TEXT, ref TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS events_once ON events (source, ref) WHERE ref IS NOT NULL;
+CREATE TABLE IF NOT EXISTS sources (kind TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (kind, path));
+CREATE TABLE IF NOT EXISTS synced (path TEXT PRIMARY KEY, inode INTEGER, offset INTEGER, at TEXT);
 CREATE INDEX IF NOT EXISTS events_by_session ON events (session, seq);
 CREATE INDEX IF NOT EXISTS events_by_time ON events (at);
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, kind, who, content = 'events', content_rowid = 'seq',
@@ -1137,7 +1153,7 @@ CREATE VIEW IF NOT EXISTS sessions AS
     FROM events e GROUP BY session;
 """
 LOG_EVENT_MAX = 200000            # characters kept of one event's text (a command that printed 50 MB keeps its first 200k)
-LOG_FIELDS = ("seq", "at", "session", "agent", "kind", "who", "text", "data")
+LOG_FIELDS = ("seq", "at", "session", "agent", "kind", "who", "text", "data")   # (and source, ref: where it came from)
 
 
 class Log(Store):
@@ -1146,6 +1162,8 @@ class Log(Store):
     JSON `data`. Found again with `search` (ranked snippets), `read` (a stretch, verbatim), `query` (read-only SQL
     over `events` and the `sessions` view), `describe` and `sessions`. Every event goes through `redact`."""
     SCHEMA, MARK = LOG_SCHEMA, "events"
+    INSERT = ("INSERT OR IGNORE INTO events (at, session, agent, kind, who, text, data, source, ref) "
+              "VALUES (?,?,?,?,?,?,?,?,?)")
 
     @staticmethod
     def _stamp() -> str:
@@ -1157,27 +1175,36 @@ class Log(Store):
         if len(text) > LOG_EVENT_MAX:
             text = text[:LOG_EVENT_MAX] + f"\n[... {len(text) - LOG_EVENT_MAX} more characters not kept]"
         data = e.get("data")
-        if data is not None and not isinstance(data, str):
-            data = json.dumps(data, ensure_ascii=False)
+        if data is not None and not isinstance(data, str):     # redacted string by string, so it stays valid JSON
+            data = json.dumps(redact_json(data), ensure_ascii=False)
+            return (e.get("at") or Log._stamp(), e.get("session"), e.get("agent"), str(e.get("kind") or "event"),
+                    e.get("who"), text, data, e.get("source"), e.get("ref"))
         return (e.get("at") or Log._stamp(), e.get("session"), e.get("agent"), str(e.get("kind") or "event"),
-                e.get("who"), text, redact(data) if data else None)
+                e.get("who"), text, redact(data) if data else None, e.get("source"), e.get("ref"))
 
     def append(self, kind: str, text: str = "", **e) -> int:
         """One event; its seq. Keywords: session, agent, who, data (JSON, or a string), at (default now)."""
         with closing(self._con()) as con, con:
-            return con.execute("INSERT INTO events (at, session, agent, kind, who, text, data) VALUES (?,?,?,?,?,?,?)",
-                               self._row({**e, "kind": kind, "text": text})).lastrowid
+            return con.execute(self.INSERT, self._row({**e, "kind": kind, "text": text})).lastrowid
 
-    def extend(self, events) -> int:
-        """Many events (dicts with kind, text and the rest), in one transaction; how many."""
+    def extend(self, events, con=None) -> int:
+        """Many events (dicts with kind, text and the rest), in one transaction; how many went in. One with a `source`
+        and `ref` it already has is skipped: a sync seeing the same thing twice adds it once."""
         rows = [self._row(e) for e in events]
-        with closing(self._con()) as con, con:
-            con.executemany("INSERT INTO events (at, session, agent, kind, who, text, data) VALUES (?,?,?,?,?,?,?)", rows)
-        return len(rows)
+
+        def put(c) -> int:                         # (rows the insert added: not the index's, nor ones already there)
+            return max(0, c.executemany(self.INSERT, rows).rowcount) if rows else 0
+        if con is not None:
+            return put(con)
+        with closing(self._con()) as c, c:
+            return put(c)
 
     def _where(self, session=None, kinds=None, since=None, until=None) -> tuple[str, list]:
         sql, args = [], []
-        for col, op, v in (("session", "IS", session), ("at", ">=", since), ("at", "<=", until)):
+        if session:                                  # a session by its name, or the start of it (b874f80a)
+            sql.append("(e.session = ? OR e.session LIKE ?)")
+            args += [session, session.replace("%", "") + "%"]
+        for col, op, v in (("at", ">=", since), ("at", "<=", until)):
             if v:
                 sql.append(f"e.{col} {op} ?")
                 args.append(v)
@@ -1186,13 +1213,27 @@ class Log(Store):
             args += list(kinds)
         return "".join(" AND " + x for x in sql), args
 
-    def search(self, query: str, n: int = 10, session=None, kinds=None, since=None, until=None) -> list[dict]:
+    # Searching the log is itself logged (a sync picks up the command and what it printed); left in, every search would
+    # find the searches before it, snippets and all. So by default a search leaves out calls to the log and their
+    # results (by the call's id where the source keeps one, else the result that came straight after it)
+    SELF = "(x.kind = 'tool_call' AND (x.text LIKE '%lorewell%log %' OR x.text LIKE '%lore.py%log %'))"
+    _ID = "(CASE WHEN json_valid({0}.data) THEN json_extract({0}.data, '$.id') END)"
+    NOT_SELF = (f" AND NOT {SELF.replace('x.', 'e.')} AND NOT (e.kind = 'tool_result' AND EXISTS (SELECT 1 FROM events x "
+                f"WHERE {SELF} AND (({_ID.format('x')} IS NOT NULL AND {_ID.format('x')} = {_ID.format('e')}) "
+                "OR (x.seq = e.seq - 1 AND x.session IS e.session))))")
+
+    def search(self, query: str, n: int = 10, session=None, kinds=None, since=None, until=None,
+               everything: bool = False) -> list[dict]:
         """Ranked events for `query` (every word first; any word if that finds nothing), newest first among equals,
-        each with a snippet; filtered by session, kinds, and a time range (since / until: "2026-12-01", "... 14:00")."""
+        each with a snippet; filtered by session, kinds, and a time range (since / until: "2026-12-01", "... 14:00").
+        Its sources are synced first, so it's never behind. Searches of the log itself are left out unless
+        `everything`."""
+        self.sync()
         con = self._con(create=False)
         if not con:
             return []
         where, args = self._where(session, kinds, since, until)
+        where += "" if everything else self.NOT_SELF
         with closing(con):
             for op in ("AND", "OR"):
                 q = fts_query(query, op)
@@ -1207,7 +1248,9 @@ class Log(Store):
         return [dict(zip(("seq", "at", "session", "agent", "kind", "who", "snippet"), r)) for r in rows]
 
     def read(self, start: int, end: int | None = None, session=None, n: int = 40) -> list[dict]:
-        """Events from seq `start` to `end` (at most `n`; default the next `n`), verbatim; only `session`'s, if given."""
+        """Events from seq `start` to `end` (at most `n`; default the next `n`), verbatim; only `session`'s, if given.
+        Like every finding command, it syncs its sources first."""
+        self.sync()
         con = self._con(create=False)
         if not con:
             return []
@@ -1220,6 +1263,7 @@ class Log(Store):
 
     def around(self, seq: int, before: int = 3, after: int = 8) -> list[dict]:
         """An event with the `before` events that led up to it and the `after` that came of it, in its session."""
+        self.sync()
         con = self._con(create=False)
         if not con:
             return []
@@ -1236,7 +1280,9 @@ class Log(Store):
 
     def query(self, sql: str, n: int = 50) -> tuple[list[str], list[tuple], bool]:
         """Read-only SQL over `events` (seq, at, session, agent, kind, who, text, data) and the `sessions` view:
-        (columns, at most `n` rows, whether there were more). Opened read-only, and anything but reading is refused."""
+        (columns, at most `n` rows, whether there were more). Opened read-only, and anything but reading is refused.
+        Its sources are synced first."""
+        self.sync()
         if not self.path.exists():
             return [], [], False
         con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=30)
@@ -1254,7 +1300,8 @@ class Log(Store):
 
     def describe(self) -> dict:
         """What's in the log: how many events and sessions, from when to when, its kinds and agents (with counts), and
-        its columns."""
+        its columns. Its sources are synced first."""
+        self.sync()
         con = self._con(create=False)
         if not con:
             return {"events": 0}
@@ -1268,7 +1315,8 @@ class Log(Store):
 
     def sessions(self, n: int = 20, since=None) -> list[dict]:
         """The sessions, latest first: each with its agent, first and last event, how many, its seq range and how it
-        opened (its first user message)."""
+        opened (its first user message). Its sources are synced first."""
+        self.sync()
         con = self._con(create=False)
         if not con:
             return []
@@ -1284,35 +1332,205 @@ class Log(Store):
         path = Path(path).expanduser()
         at = at or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime))
         base = {"session": session or path.stem, "agent": agent, "at": at}
-        events = []
-        for m in read_jsonl(path):
-            role = m.get("role")
-            if role not in ("user", "assistant"):
+        return self.extend(e for m in read_jsonl(path) if m.get("role") in ("user", "assistant")
+                           for e in message_events(m["role"], m.get("content"), base))
+
+    # --- sources: where a log reads events from by itself (hobkin's out logs, Claude Code's transcripts)
+    def add_source(self, kind: str, path) -> str:
+        if kind not in SOURCES:
+            raise LoreError(f"no source kind {kind!r}: {', '.join(SOURCES)}")
+        path = str(Path(path).expanduser().resolve())
+        with closing(self._con()) as con, con:
+            con.execute("INSERT OR IGNORE INTO sources (kind, path) VALUES (?, ?)", (kind, path))
+        return path
+
+    def sources(self) -> list[tuple[str, str]]:
+        con = self._con(create=False)
+        if not con:
+            return []
+        with closing(con):
+            return con.execute("SELECT kind, path FROM sources ORDER BY kind, path").fetchall()
+
+    def sync(self) -> int:
+        """Read what's new in every source (each file from where the last sync stopped, from the top if it's been
+        cut back or replaced); how many events went in. Quick when nothing's changed: a stat a file."""
+        srcs = self.sources()
+        if not srcs:
+            return 0
+        added = 0
+        with closing(self._con()) as con:
+            for kind, root in srcs:
+                reader = SOURCES[kind]
+                for path in reader.files(Path(root)):
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    row = con.execute("SELECT inode, offset FROM synced WHERE path = ?", (str(path),)).fetchone()
+                    start = row[1] if row and row[0] == st.st_ino and row[1] <= st.st_size else 0
+                    if start == st.st_size:
+                        continue
+                    with open(path, "rb") as f:
+                        f.seek(start)
+                        chunk = f.read()
+                    end = chunk.rfind(b"\n") + 1                # whole lines only: the rest waits for next time
+                    if not end:
+                        continue
+                    with con:
+                        added += self.extend(reader.events(path, chunk[:end].decode("utf-8", "replace"), start), con)
+                        con.execute("INSERT OR REPLACE INTO synced (path, inode, offset, at) VALUES (?,?,?,?)",
+                                    (str(path), st.st_ino, start + end, self._stamp()))
+        return added
+
+
+def message_events(role: str, content, base: dict) -> list[dict]:
+    """A message's content (text, or blocks of text, tool_use and tool_result) as events: user and assistant for
+    text, tool_call (who: the tool; text: its command, or its input) and tool_result. Thinking is left out."""
+    blocks = content if isinstance(content, list) else [{"type": "text", "text": str(content or "")}]
+    out = []
+    for i, b in enumerate(blocks):
+        if not isinstance(b, dict):
+            continue
+        t, e = b.get("type"), {**base, "ref": f"{base['ref']}:{i}" if base.get("ref") else None}
+        if t == "text" and (b.get("text") or "").strip():
+            out.append({**e, "kind": role, "text": b["text"]})
+        elif t == "tool_use":
+            inp = b.get("input") or {}
+            text = inp.get("command") if isinstance(inp.get("command"), str) else json.dumps(inp, ensure_ascii=False)
+            out.append({**e, "kind": "tool_call", "who": b.get("name"), "text": text, "data": {"id": b.get("id"), "input": inp}})
+        elif t == "tool_result":
+            c = b.get("content")
+            text = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+            out.append({**e, "kind": "tool_result", "text": text, "data": {"id": b.get("tool_use_id"), "error": bool(b.get("is_error"))}})
+    return out
+
+
+class HobkinOut:
+    """hobkin's out logs (each agent's `out`, and the copies compaction keeps in `archive/out-*.log`): entries of
+    `YYYY-MM-DD HH:MM:SS who> text`, more lines indented four spaces. An agent's words are `agent>`, a command `$>` and
+    what it printed `=>`, hobkin's own notices `hobkin>`; people write under their names. A session is one out log
+    (live, then archived: the same first entry, so the same session); an entry seen in both is stored once."""
+    TOOLS = {"read_file", "write_file", "edit_file", "fetch_url", "web_search", "view_image", "skill", "goal", "remind",
+             "reminders", "session", "brownie", "pane", "field_lore", "hold", "notify", "job", "reminder"}
+    ENTRY = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ([^>\n]{1,60})> ?(.*)$")
+
+    @staticmethod
+    def files(root: Path):
+        for d in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))) if root.is_dir() else []:
+            yield from sorted((d / "archive").glob("out-*.log")) if (d / "archive").is_dir() else []
+            if (d / "out").is_file():
+                yield d / "out"
+
+    @classmethod
+    def events(cls, path: Path, text: str, offset: int) -> list[dict]:
+        agent = path.parent.name if path.name == "out" else path.parent.parent.name
+        first = cls._first(path)
+        session = f"{agent} {first}" if first else agent
+        out, cur = [], None
+        for line in text.split("\n"):
+            m = cls.ENTRY.match(line)
+            if m:
+                if cur:
+                    out.append(cur)
+                at, who, body = m.groups()
+                who = who.strip()
+                kind = ("assistant" if who in ("agent", "aside") else "tool_call" if who == "$" or who in cls.TOOLS
+                        else "tool_result" if who == "=" else "system" if who in ("hobkin", "tidy") else "user")
+                cur = {"at": at, "agent": agent, "session": session, "kind": kind,
+                       "who": {"agent": None, "$": "bash", "=": None}.get(who, who), "text": body, "source": "hobkin"}
+            elif cur is not None and line.startswith("    "):
+                cur["text"] += "\n" + line[4:]
+        if cur:
+            out.append(cur)
+        for e in out:                                    # the same entry (live, then archived) is one event
+            e["ref"] = hashlib.sha1(f"{agent}|{e['at']}|{e['who']}|{e['text']}".encode()).hexdigest()[:20]
+        return out
+
+    @staticmethod
+    def _first(path: Path) -> str:
+        """The time of a log's first entry: what makes its session's name, the same live and archived."""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                m = HobkinOut.ENTRY.match(f.readline())
+            return m.group(1) if m else ""
+        except OSError:
+            return ""
+
+
+class ClaudeCode:
+    """Claude Code's session transcripts (~/.claude/projects/*/*.jsonl): a JSON line per message, with its time,
+    session and a uuid (so a line seen twice is stored once). The agent is `claude-code`, the project its folder. A
+    subagent's lines are a session of their own (SESSION/AGENT); a compaction's summary is kind `summary`, a message
+    that didn't come from a person (a notification) `system`; the harness's meta lines are left out."""
+
+    @staticmethod
+    def files(root: Path):
+        return sorted(root.rglob("*.jsonl")) if root.is_dir() else []
+
+    @staticmethod
+    def events(path: Path, text: str, offset: int) -> list[dict]:
+        out = []
+        for line in text.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
                 continue
-            blocks = m.get("content") if isinstance(m.get("content"), list) else [{"type": "text", "text": str(m.get("content") or "")}]
-            for b in blocks:
-                t = b.get("type")
-                if t == "text" and (b.get("text") or "").strip():
-                    events.append({**base, "kind": role, "text": b["text"]})
-                elif t == "tool_use":
-                    inp = b.get("input") or {}
-                    events.append({**base, "kind": "tool_call", "who": b.get("name"),
-                                   "text": inp.get("command") if isinstance(inp.get("command"), str) else json.dumps(inp, ensure_ascii=False),
-                                   "data": {"id": b.get("id"), "input": inp}})
-                elif t == "tool_result":
-                    c = b.get("content")
-                    text = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
-                    events.append({**base, "kind": "tool_result", "text": text,
-                                   "data": {"id": b.get("tool_use_id"), "error": bool(b.get("is_error"))}})
-        return self.extend(events)
+            m = e.get("message")
+            if e.get("type") not in ("user", "assistant") or not isinstance(m, dict) or not e.get("uuid") or e.get("isMeta"):
+                continue                                 # (meta lines are the harness's bookkeeping, not anyone's words)
+            at = e.get("timestamp") or ""
+            try:
+                at = datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                at = Log._stamp()
+            session = e.get("sessionId") + (f"/{e['agentId']}" if e.get("agentId") else "") if e.get("sessionId") else None
+            base = {"at": at, "session": session, "agent": "claude-code", "source": "claude-code",
+                    "ref": e["uuid"], "project": path.parent.name}
+            origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
+            role = ("summary" if e.get("isCompactSummary") else "system" if origin.get("kind") not in (None, "human")
+                    else m.get("role") or e["type"])     # a summary isn't anyone's words; nor is the harness's notice
+            for ev in message_events(role, m.get("content"), base):
+                ev.pop("project", None)
+                ev["data"] = {**(ev.get("data") or {}), "project": base["project"], "cwd": e.get("cwd")}
+                if e.get("isSidechain"):
+                    ev["data"]["sidechain"] = True
+                out.append(ev)
+        return out
 
 
-def log_line(e: dict, width: int | None = 300) -> str:
-    """One event for people (and agents) to read: #seq time [session] kind who: text (clipped to `width`, or whole)."""
+SOURCES = {"hobkin": HobkinOut, "claude-code": ClaudeCode}
+
+
+UUID_RE = re.compile(r"\b([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+
+
+def short_session(name) -> str:
+    """A session's name as shown: ids cut to their first 8 characters (enough to tell them apart, and to give
+    --session, which takes the start of a name)."""
+    return UUID_RE.sub(r"\1", name) if name else "-"
+
+
+def log_line(e: dict, width: int | None = 300, lines: bool = False) -> str:
+    """One event for people (and agents) to read: #seq time [session] kind who: text, clipped to `width` (or whole).
+    With `lines` (reading, not searching) its own lines are kept, indented under it: code reads as code."""
     text = e.get("text") if "text" in e else e.get("snippet", "")
-    text = text if width is None else clip_line(text, width)
-    return (f"#{e['seq']} {e['at']} [{e.get('session') or '-'}] {e['kind']}{' ' + e['who'] if e.get('who') else ''}: "
-            f"{text}")
+    if lines:
+        if width is not None and len(text) > width:
+            text = text[:width] + f"\n[... {len(text) - width} more characters: --full for all of it]"
+        text = text.replace("\n", "\n    ")
+    elif width is not None:
+        text = clip_line(text, width)
+    return (f"#{e['seq']} {e['at']} [{short_session(e.get('session'))}] {e['kind']}"
+            f"{' ' + e['who'] if e.get('who') else ''}: {text}")
+
+
+def when_from(v: str | None) -> str | None:
+    """A time to search from or to: as given (2026-12-01, 2026-12-01 14:00), or that long ago (90m, 6h, 2d, 1w)."""
+    m = re.fullmatch(r"\s*(\d+)\s*([mhdw])\s*", v or "")
+    if not m:
+        return v
+    secs = int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)]
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - secs))
 
 
 def cmd_log(args) -> str:
@@ -1324,11 +1542,12 @@ def cmd_log(args) -> str:
     if a.gcmd == "import":
         return "\n".join(f"{f}: {lg.import_messages(f, session=a.session, agent=a.agent)} events" for f in a.files)
     if a.gcmd == "search":
-        hits = lg.search(" ".join(a.query), a.n, session=a.session, kinds=a.kind, since=a.since, until=a.until)
+        hits = lg.search(" ".join(a.query), a.n, session=a.session, kinds=a.kind, since=when_from(a.since),
+                         until=when_from(a.until), everything=a.all)
         return "\n".join(log_line(h) for h in hits) or f"nothing for {' '.join(a.query)!r}"
     if a.gcmd == "read":
         rows = lg.around(a.start) if a.around else lg.read(a.start, a.end, session=a.session, n=a.n)
-        return "\n\n".join(log_line(e, None if a.full else 2000) for e in rows) or "no events there"
+        return "\n\n".join(log_line(e, None if a.full else 2000, lines=True) for e in rows) or "no events there"
     if a.gcmd == "query":
         cols, rows, more = lg.query(" ".join(a.sql), a.n)
         cell = lambda v: clip_line(str(v), 200) if v is not None else ""
@@ -1345,11 +1564,23 @@ def cmd_log(args) -> str:
                 f"columns (events): {', '.join(d['columns'])}; and the sessions view: session, agent, first, last, events, "
                 "from_seq, to_seq, opening")
     if a.gcmd == "sessions":
-        rows = lg.sessions(a.n, a.since)
-        return "\n".join(f"{r['session'] or '-'} ({r['agent'] or '-'}): {r['first']} to {r['last']}, {r['events']} events, "
+        rows = lg.sessions(a.n, when_from(a.since))
+        return "\n".join(f"{short_session(r['session'])} ({r['agent'] or '-'}): {r['first']} to {r['last']}, {r['events']} events, "
                          f"#{r['from_seq']}-#{r['to_seq']}" + (f"\n    {clip_line(r['opening'], 140)}" if r["opening"] else "")
                          for r in rows) or "no sessions yet"
-    raise LoreError("log PATH append|import|search|read|query|describe|sessions")
+    if a.gcmd == "source":
+        if a.action == "add":
+            if not a.kind or not a.source_path:
+                raise LoreError("source add KIND PATH (hobkin ~/.hobkins, claude-code ~/.claude/projects)")
+            where = lg.add_source(a.kind, a.source_path)
+            return f"{a.kind} source: {where}; {lg.sync()} events read from it"
+        return "\n".join(f"{k}: {p}" for k, p in lg.sources()) or "no sources (source add KIND PATH)"
+    if a.gcmd == "sync":
+        return f"{lg.sync()} new events"
+    if a.gcmd == "skill":
+        folder = skill_folder(install_dir(a), "history", log_skill_md(lg.path.resolve()))
+        return f"installed the history skill: {folder}"
+    raise LoreError("log PATH append|import|search|read|query|describe|sessions|source|sync|skill")
 
 
 # ---- install: the skill folder any skill-reading agent uses (hobkin, Claude Code): SKILL.md, lore.py, the lore
@@ -1471,19 +1702,27 @@ def install_dir(args) -> Path:
                     "say where with --to DIR (or --hobkin, --claude, --project DIR)")
 
 
+def skill_folder(base: Path, name: str, skill: str) -> Path:
+    """A skill folder at base/name, for any skill-reading agent: SKILL.md, and this file as lore.py (what its
+    commands run). What else a skill carries (a lore, its files), its caller adds."""
+    folder = base / name
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(__file__).resolve(), folder / "lore.py")
+    (folder / "SKILL.md").write_text(skill, encoding="utf-8")
+    return folder
+
+
 def install(lore_path: Path, base: Path) -> Path:
     lore = Lore(lore_path)
     meta = lore.meta
     has_tools = bool(lore.q("SELECT COUNT(*) FROM tools")[0][0])
     has_examples = bool(lore.q("SELECT COUNT(*) FROM examples WHERE checked = 'pass'")[0][0])
     lore.con.close()
-    folder = base / f"{meta['name']}-lore"
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = skill_folder(base, f"{meta['name']}-lore", skill_md(meta, has_tools, has_examples))
     for old in folder.glob("*.lore.db"):          # a reinstall replaces the lore; notes (*.notes.db) stay
         if old.name != f"{meta['name']}.lore.db":
             old.unlink()
     shutil.copyfile(lore_path, folder / f"{meta['name']}.lore.db")
-    shutil.copyfile(Path(__file__).resolve(), folder / "lore.py")
     shutil.rmtree(folder / "files", ignore_errors=True)       # the lore's files, as this version of it has them
     for f in lore_files(meta):
         target = (folder / "files" / f["path"]).resolve()
@@ -1493,8 +1732,40 @@ def install(lore_path: Path, base: Path) -> Path:
         target.write_bytes(f["data"])
         if f["exec"]:
             target.chmod(target.stat().st_mode | 0o111)
-    (folder / "SKILL.md").write_text(skill_md(meta, has_tools, has_examples), encoding="utf-8")
     return folder
+
+
+def log_skill_md(path: Path) -> str:
+    """SKILL.md for a log: the `history` skill. Its path is written in, so the commands just work."""
+    run = f'python3 "<this skill\'s folder>/lore.py" log "{path}"'
+    desc = ("Everything that happened before, kept word for word and searchable: past sessions' messages, decisions, "
+            "commands and what they printed (yours, and other agents' on this machine). Use it whenever you need "
+            "something from earlier (what was decided and why, a command that worked, what someone asked for, an "
+            "error seen before) instead of guessing, re-deriving it or asking again.")
+    return "\n".join([
+        "---", "name: history", f"description: {json.dumps(desc)}", "---", "",
+        "# History: what happened before", "",
+        "Every session's messages, tool calls and results, kept as they were and searched when wanted (nothing "
+        "was summarised away). New events are picked up as you search. Every command below is", "",
+        f"    {run} COMMAND ...", "",
+        "## Commands", "",
+        "| Command | What it gives |", "| --- | --- |",
+        "| `search WORDS [--since 2d] [--until ...] [--session S] [--kind K]` | Ranked events with snippets "
+        "(`#seq time [session] kind who: ...`) |",
+        "| `read SEQ --around` | That event with what led up to it and what came of it, word for word |",
+        "| `read SEQ [END] [--full]` | A stretch of events, in order |",
+        "| `sessions [--since DATE]` | The sessions, latest first, each with how it opened |",
+        "| `describe` | What's in it: how many events, from when, kinds, agents, columns |",
+        "| `query \"SQL\"` | Read-only SQL over `events` (seq, at, session, agent, kind, who, text, data) and the "
+        "`sessions` view |", "",
+        "## Finding things", "",
+        "- **Search with the exact words that would have been used:** a file or command name, an error's text, a "
+        "person, a ticket id. Then `read SEQ --around` the best hit: the answer is usually just before or after it.",
+        "- **Kinds:** `user` (what people said), `assistant` (what agents said), `tool_call` (who: the tool; text: "
+        "the command), `tool_result` (what it printed), `system` (the harness's notices).",
+        "- **SQL for the rest:** `SELECT seq, at, text FROM events WHERE kind = 'tool_call' AND text LIKE "
+        "'%deploy%' ORDER BY seq DESC LIMIT 10`.",
+        "- **It's what happened, not what's true now:** check the real thing before acting on what you find.", ""])
 
 
 # ---- build: any documentation -> a pack source, with a model (gather, chunk, distill, verify, finish)
@@ -3147,7 +3418,9 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("query", nargs="+")
     x.add_argument("-n", type=int, default=10)
     x.add_argument("--session"); x.add_argument("--kind", action="append", help="this kind only (repeatable)")
-    x.add_argument("--since", help="from this time on (2026-12-01, or 2026-12-01 14:00)"); x.add_argument("--until")
+    x.add_argument("--since", help="from this time on: 2026-12-01, 2026-12-01 14:00, or ago: 90m, 6h, 2d, 1w")
+    x.add_argument("--until", help="up to this time (the same forms)")
+    x.add_argument("--all", action="store_true", help="searches of the log itself too (left out by default)")
     x = gsub.add_parser("read", help="events from SEQ (to END), verbatim; --around: what led up to it and came of it")
     x.add_argument("start", type=int)
     x.add_argument("end", type=int, nargs="?")
@@ -3157,6 +3430,14 @@ def parser() -> argparse.ArgumentParser:
     x = gsub.add_parser("query", help="read-only SQL over events and the sessions view")
     x.add_argument("sql", nargs="+")
     x.add_argument("-n", type=int, default=50)
+    x = gsub.add_parser("source", help="where it reads events from by itself: add KIND PATH (hobkin, claude-code), or list")
+    x.add_argument("action", nargs="?", choices=["add", "list"], default="list")
+    x.add_argument("kind", nargs="?", help="hobkin (a hobkin home: its agents' out logs) or claude-code (its projects folder)")
+    x.add_argument("source_path", nargs="?", metavar="PATH")
+    x = gsub.add_parser("sync", help="read what's new in its sources now (every search does this first)")
+    x = gsub.add_parser("skill", help="install the history skill for it (any skill-reading agent: hobkin, Claude Code)")
+    x.add_argument("--to", help="this skills folder"); x.add_argument("--claude", action="store_true")
+    x.add_argument("--hobkin", action="store_true"); x.add_argument("--project")
     x = gsub.add_parser("describe", help="what's in it: events, sessions, time span, kinds, agents, columns")
     x = gsub.add_parser("sessions", help="the sessions, latest first")
     x.add_argument("-n", type=int, default=20)
@@ -3291,7 +3572,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def cli() -> None:
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except BrokenPipeError:                     # its reader stopped early (| head): that's fine, and nothing to say
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
 
 
 if __name__ == "__main__":

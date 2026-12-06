@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -148,6 +149,118 @@ class LogTest(unittest.TestCase):
         r = subprocess.run([sys.executable, str(HERE.parent / "lorewell.py"), "log", str(self.path), "append", "note", "-",
                             "--session", "s9"], input="from stdin\n", capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout.strip(), "#7")
+
+
+class SourcesTest(unittest.TestCase):
+    """A log reading by itself: hobkin's out logs and Claude Code's transcripts, synced as it's searched."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.log = lorewell.Log(self.root / "history.log.db")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def hobkin(self):
+        ana = self.root / "hob" / "ana"
+        (ana / "archive").mkdir(parents=True)
+        (self.root / "hob" / "_shared").mkdir()
+        old = ("2026-12-01 09:00:00 frank> move the billing jobs to the new cluster\n"
+               "2026-12-01 09:00:04 agent> On it!\n"
+               "2026-12-01 09:00:05 $> kubectl apply -f billing-cron.yaml\n"
+               "2026-12-01 09:00:07 => (exit code 0; now in ~/ops)\n    cronjob.batch/billing-nightly created\n"
+               "2026-12-01 09:00:09 read_file> deploy/README.md\n")
+        (ana / "archive" / "out-20261201-090010.log").write_text(old)
+        (ana / "out").write_text("2026-12-02 10:00:00 frank> and the token is password=hunter2hunter2\n")
+        return ana
+
+    def test_hobkin_out_logs(self):
+        ana = self.hobkin()
+        self.log.add_source("hobkin", self.root / "hob")
+        rows = self.log.read(1, 100)
+        self.assertEqual([(r["kind"], r["who"]) for r in rows], [("user", "frank"), ("assistant", None), ("tool_call", "bash"),
+                                                                ("tool_result", None), ("tool_call", "read_file"), ("user", "frank")])
+        self.assertEqual(rows[3]["text"], "(exit code 0; now in ~/ops)\ncronjob.batch/billing-nightly created")
+        self.assertEqual(rows[0]["session"], "ana 2026-12-01 09:00:00")
+        self.assertEqual(rows[0]["agent"], "ana")
+        self.assertNotIn("hunter2hunter2", rows[5]["text"])
+        with open(ana / "out", "a") as f:                       # it goes on: only what's new is read
+            f.write("2026-12-02 10:00:05 agent> thanks!\n")
+        self.assertEqual(self.log.sync(), 1)
+        self.assertEqual(self.log.sync(), 0)
+        # compaction: the live log is archived (the same entries again: stored once) and starts afresh
+        (ana / "archive" / "out-20261202-100010.log").write_text((ana / "out").read_text())
+        (ana / "out").write_text("2026-12-02 11:00:00 frank> next thing\n")
+        self.assertEqual(self.log.sync(), 1)
+        self.assertEqual(self.log.describe()["events"], 8)
+
+    def claude(self):
+        proj = self.root / "cc" / "-home-me-repo"
+        (proj / "s1" / "subagents").mkdir(parents=True)
+        line = lambda **e: json.dumps({"sessionId": "11111111-2222-3333-4444-555555555555", "cwd": "/home/me/repo", **e}) + "\n"
+        (proj / "11111111-2222-3333-4444-555555555555.jsonl").write_text(
+            line(type="user", uuid="u1", timestamp="2026-12-03T09:00:00Z", message={"role": "user", "content": "why is the build red?"})
+            + line(type="user", uuid="u2", isMeta=True, timestamp="2026-12-03T09:00:00Z",
+                   message={"role": "user", "content": "<local-command-caveat>harness</local-command-caveat>"})
+            + line(type="assistant", uuid="a1", timestamp="2026-12-03T09:00:05Z", message={"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "Checking the CI log."},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "gh run view --log-failed"}}]})
+            + line(type="user", uuid="r1", timestamp="2026-12-03T09:00:09Z", message={"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "test_parse FAILED: KeyError 'sku'"}]})
+            + line(type="user", uuid="c1", isCompactSummary=True, timestamp="2026-12-03T10:00:00Z",
+                   message={"role": "user", "content": "This session is being continued: the build was red because..."})
+            + line(type="queue-operation", uuid="q1", timestamp="2026-12-03T10:00:00Z"))
+        (proj / "s1" / "subagents" / "agent-x.jsonl").write_text(
+            line(type="user", uuid="s1", agentId="abc123", isSidechain=True, timestamp="2026-12-03T09:30:00Z",
+                 message={"role": "user", "content": "survey the parser"}))
+        return proj
+
+    def test_claude_code_transcripts(self):
+        self.claude()
+        self.log.add_source("claude-code", self.root / "cc")
+        events = self.log.read(1, 100)
+        rows = {r["text"][:20]: r for r in events}
+        start = lambda t: next(r for r in events if r["text"].startswith(t))
+        self.assertEqual(sorted(r["kind"] for r in rows.values()),
+                         ["assistant", "summary", "tool_call", "tool_result", "user", "user"])
+        self.assertNotIn("hmm", json.dumps(list(rows.values())), "thinking is left out")
+        self.assertNotIn("<local-command-caveat>", json.dumps(list(rows.values())), "meta lines are left out")
+        self.assertEqual(start("gh run view")["who"], "Bash")
+        self.assertEqual(start("survey the parser")["session"], "11111111-2222-3333-4444-555555555555/abc123")
+        self.assertEqual(json.loads(start("why is the build red")["data"])["project"], "-home-me-repo")
+        self.assertEqual(self.log.sync(), 0, "a line seen again is stored once")
+        hit = self.log.search("sku", session="11111111")              # a session by the start of its name
+        self.assertEqual([h["kind"] for h in hit], ["tool_result"])
+
+    def test_searches_of_the_log_leave_themselves_out(self):
+        self.log.extend([
+            {"kind": "user", "text": "deploy the widget service", "session": "s"},
+            {"kind": "tool_call", "who": "Bash", "text": 'python3 "/x/lore.py" log "/x/h.db" search widget deploy',
+             "session": "s", "data": {"id": "t9"}},
+            {"kind": "tool_result", "text": "#1 [s] user: deploy the [widget] service", "session": "s", "data": {"id": "t9"}},
+            {"kind": "tool_call", "who": "bash", "text": "lorewell log h.db search widget", "session": "h"},
+            {"kind": "tool_result", "text": "#1 [s] user: deploy the [widget] service", "session": "h"}])
+        self.assertEqual([h["seq"] for h in self.log.search("widget")], [1])
+        self.assertEqual(len(self.log.search("widget", everything=True)), 5)
+
+    def test_relative_times_and_valid_json(self):
+        self.assertEqual(lorewell.when_from("2026-12-01"), "2026-12-01")
+        self.assertTrue(lorewell.when_from("2d") < time.strftime("%Y-%m-%d %H:%M:%S"))
+        seq = self.log.append("tool_call", "x", data={"token": {"nested": "sk-abcdefghijklmnopqrstuvwx"}, "ok": [1, 2]})
+        data = json.loads(self.log.read(seq, seq)[0]["data"])         # still JSON, the secret out
+        self.assertEqual(data["ok"], [1, 2])
+        self.assertNotIn("sk-abcdefghijklmnopqrstuvwx", json.dumps(data))
+
+    def test_history_skill(self):
+        self.log.append("user", "x")
+        r = subprocess.run([sys.executable, str(HERE.parent / "lorewell.py"), "log", str(self.log.path), "skill",
+                            "--to", str(self.root / "skills")], capture_output=True, text=True, timeout=60)
+        skill = (self.root / "skills" / "history" / "SKILL.md").read_text()
+        self.assertIn("installed the history skill", r.stdout, r.stderr)
+        self.assertTrue(skill.startswith("---\nname: history\ndescription: \""))
+        self.assertIn(str(self.log.path.resolve()), skill)
+        self.assertTrue((self.root / "skills" / "history" / "lore.py").exists())
 
 
 class StoresTest(unittest.TestCase):

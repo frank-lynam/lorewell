@@ -307,14 +307,38 @@ searches the log, reads the stretch it found word for word, or asks it in SQL. T
 that works; and nothing has to guess at writing time what will matter later.
 
 ```
-lorewell log FILE append user "move the billing jobs to the new cluster" --session s1 --agent ana
-lorewell log FILE import context-*.jsonl --agent ana   # conversations (JSON lines of messages) into the log
-lorewell log FILE search billing cron --since 2026-11-01      # ranked events, with snippets
+lorewell log FILE source add hobkin ~/.hobkins               # read every hobkin's out logs here, by itself
+lorewell log FILE source add claude-code ~/.claude/projects  # and Claude Code's session transcripts
+lorewell log FILE skill                     # the history skill, for the agent that's here (hobkin, Claude Code)
+lorewell log FILE search billing cron --since 2d       # ranked events, with snippets (2d, 6h, or a date)
 lorewell log FILE read 4182 --around        # what led up to event 4182 and what came of it, verbatim
-lorewell log FILE query "SELECT kind, COUNT(*) FROM events WHERE session = 's1' GROUP BY kind"
+lorewell log FILE query "SELECT kind, COUNT(*) FROM events WHERE session LIKE 'b874%' GROUP BY kind"
 lorewell log FILE describe                  # events, sessions, time span, kinds, agents, columns
 lorewell log FILE sessions                  # latest first, each with how it opened
+lorewell log FILE append user "move the billing jobs" --session s1   # or write events yourself
+lorewell log FILE import conversation.jsonl                          # or bring in a conversation file
 ```
+
+**It reads by itself.** Give a log its sources and it keeps up with them: every search (and read, query,
+sessions) first reads what's new in each, from where it stopped last time (a stat a file when nothing's changed;
+a file cut back or replaced is read again from the top, and what it already has is stored once). Nothing about the
+agents changes: hobkin keeps writing its out logs and Claude Code its transcripts, as they always have.
+
+- **hobkin:** each agent's `out` log and the copies compaction keeps in `archive/`: what people said, what the agent
+  said, each command and what it printed (hobkin keeps the first 1,000 and last 800 characters of a long output
+  there), and its notices. One out log is one session, the same name live and archived.
+- **Claude Code:** every session's transcript, each message in full, with its time; a subagent's work is a session of
+  its own (`SESSION/AGENT`), a compaction's summary is kind `summary` (not someone's words), a notification
+  `system`, and the harness's own bookkeeping lines are left out. Thinking isn't kept.
+- **hobkin deletes archives after 30 days:** if no search reads its log for that long, run `lorewell log FILE sync`
+  from cron (daily is plenty) so nothing's lost before it's read.
+- **The history skill** (`log FILE skill`) is a standard skill folder with this log's path written in: any
+  skill-reading agent searches its past with it, no change to the agent.
+
+**Made for searching, by searching it.** Searching the log is itself logged; left in, every search would find the
+searches before it. So a search leaves out calls to the log and what they printed (`--all` puts them back). Session
+ids show as their first 8 characters, which `--session` takes. `read` keeps an event's lines (code reads as code);
+`search` keeps each hit to a line.
 
 - **Append-only, for real.** Events can't be changed or taken out: the database refuses (triggers), whoever asks.
   Each event has a `seq`, a time, its session and agent, its `kind` and `who`, its `text` and any JSON `data`.
@@ -322,13 +346,14 @@ lorewell log FILE sessions                  # latest first, each with how it ope
   run. The `sessions` view (each session's span, size and opening message) is SQL, worked out when it's asked for.
 - **SQL, read-only.** `query` opens the log read-only and refuses anything but reading (no writes, no `ATTACH`, no
   `PRAGMA`), and returns at most `-n` rows. Every other command is bounded too.
-- **Secrets never get in.** Every event goes through the same redaction floor as notes and living lores; an event's
-  text is kept up to 200,000 characters (a command that printed more keeps its start).
+- **Secrets never get in.** Every event goes through the same redaction floor as notes and living lores (an event's
+  JSON data string by string, so it stays valid JSON); an event's text is kept up to 200,000 characters (a command
+  that printed more keeps its start).
 - **Only its owner reads it** (mode 600), like every file lorewell writes for agents.
 - **Distilled facts can point back.** A living lore topic's `--source` can name where it came from (`log FILE#4182`),
   so a fact that looks stale can be checked against what was actually said.
-- From Python: `lorewell.Log(path)` with `append`, `extend`, `import_messages`, `search`, `read`, `around`, `query`,
-  `describe` and `sessions`.
+- From Python: `lorewell.Log(path)` with `append`, `extend`, `import_messages`, `add_source`, `sync`, `search`, `read`,
+  `around`, `query`, `describe` and `sessions`.
 
 Notes, living lores and logs are the three kinds of file agents keep, and they share one base (`Store`): created
 when first written, its schema made once, owner-only, every write redacted.
