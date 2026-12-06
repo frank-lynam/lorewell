@@ -51,7 +51,7 @@ Standard library only; Python 3.9+. See README.md for the pack source format.
 
 from __future__ import annotations
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 import argparse
 import base64
@@ -725,13 +725,14 @@ class Store:
     def __init__(self, path):
         self.path = Path(path).expanduser()
 
-    def _con(self, create: bool = True):
-        """A connection; None when the file isn't there and `create` is off (reading a store nobody's written)."""
+    def _con(self, create: bool = True, wait: float = 30):
+        """A connection; None when the file isn't there and `create` is off (reading a store nobody's written).
+        `wait`: how long a write waits for another writer before giving up."""
         if not create and not self.path.exists():
             return None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         new = not self.path.exists()
-        con = sqlite3.connect(self.path, timeout=30)
+        con = sqlite3.connect(self.path, timeout=wait)
         if new:
             os.chmod(self.path, 0o600)        # what agents keep is theirs and their people's: only its owner reads it
         if not con.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (self.MARK,)).fetchone():
@@ -1426,30 +1427,45 @@ class Log(Store):
             con.execute("INSERT OR IGNORE INTO sources (kind, path) VALUES (?, ?)", (kind, path))
         return path
 
-    def sources(self) -> list[tuple[str, str]]:
-        con = self._con(create=False)
+    def sources(self, wait: float = 30) -> list[tuple[str, str]]:
+        con = self._con(create=False, wait=wait)
         if not con:
             return []
         with closing(con):
             return con.execute("SELECT kind, path FROM sources ORDER BY kind, path").fetchall()
 
-    def sync(self) -> int:
+    def sync(self, wait: float = 30) -> int:
         """Read what's new in every source (each file from where the last sync stopped, from the top if it's been
         cut back or replaced); how many events went in. Quick when nothing's changed: a stat a file. Where the log
-        can't be written (an agent sandboxed to its workspace), it's read as it is: 0."""
+        can't be written (an agent sandboxed to its workspace), it's read as it is: 0. If another writer holds it
+        longer than `wait` seconds (another agent syncing the same sources: it'll read them), 0 too."""
         try:
-            return self._sync()
+            return self._sync(wait)
         except sqlite3.OperationalError as e:
-            if "readonly" in str(e) or "read-only" in str(e) or "unable to open" in str(e):
+            if any(x in str(e) for x in ("readonly", "read-only", "unable to open", "locked", "busy")):
                 return 0
             raise
 
-    def _sync(self) -> int:
-        srcs = self.sources()
+    def has_read(self, path) -> bool:
+        """Has a sync read all of this file (as it is now)? What may be deleted without losing anything from the log:
+        hobkin deletes an old archive only when this says so."""
+        con = self._con(create=False)
+        if not con:
+            return False
+        try:
+            st = Path(path).stat()
+        except OSError:
+            return True                                 # (gone already: nothing left to lose)
+        with closing(con):
+            row = con.execute("SELECT inode, offset FROM synced WHERE path = ?", (str(Path(path).resolve()),)).fetchone()
+        return bool(row) and row[0] == st.st_ino and row[1] >= st.st_size
+
+    def _sync(self, wait: float = 30) -> int:
+        srcs = self.sources(wait)
         if not srcs:
             return 0
         added = 0
-        with closing(self._con()) as con:
+        with closing(self._con(wait=wait)) as con:
             for kind, root in srcs:
                 reader = SOURCES[kind]
                 for path in reader.files(Path(root)):

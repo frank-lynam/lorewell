@@ -324,6 +324,29 @@ class FindingTest(unittest.TestCase):
         lorewell.hobkin_history(home)                                   # an upgraded lorewell: the skill follows
         self.assertIn("name: history", skill.read_text())
 
+    def test_what_may_be_deleted_and_a_busy_log(self):
+        home = Path(self.tmp.name) / "hobkins"
+        (home / "ana" / "archive").mkdir(parents=True)
+        old = home / "ana" / "archive" / "out-20261001-090000.log"
+        old.write_text("2026-10-01 09:00:00 frank> the blue binder\n")
+        log = lorewell.hobkin_history(home)
+        self.assertFalse(log.has_read(old), "not read yet: not to be deleted")
+        log.sync()
+        self.assertTrue(log.has_read(old))
+        with open(old, "a") as f:
+            f.write("2026-10-01 09:01:00 frank> and the red one\n")
+        self.assertFalse(log.has_read(old), "grown since: the new part isn't read")
+        held = sqlite3.connect(log.path)
+        held.execute("BEGIN EXCLUSIVE")                                # another hobkin syncing, say
+        try:
+            t0 = time.time()
+            self.assertEqual(log.sync(wait=0.5), 0)
+            self.assertLess(time.time() - t0, 5, "a busy log isn't waited on for long")
+        finally:
+            held.rollback()
+            held.close()
+        self.assertEqual(log.sync(), 1)
+
     def test_a_log_it_cant_write_is_still_searched(self):
         home = Path(self.tmp.name) / "hobkins"
         (home / "ana").mkdir(parents=True)
