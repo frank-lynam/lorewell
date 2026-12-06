@@ -51,7 +51,7 @@ Standard library only; Python 3.9+. See README.md for the pack source format.
 
 from __future__ import annotations
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 import argparse
 import base64
@@ -1199,8 +1199,12 @@ class Log(Store):
         with closing(self._con()) as c, c:
             return put(c)
 
-    def _where(self, session=None, kinds=None, since=None, until=None) -> tuple[str, list]:
+    def _where(self, session=None, kinds=None, since=None, until=None, agent=None, who=None) -> tuple[str, list]:
         sql, args = [], []
+        for col, v in (("agent", agent), ("who", who)):
+            if v:
+                sql.append(f"e.{col} = ?")
+                args.append(v)
         if session:                                  # a session by its name, or the start of it (b874f80a)
             sql.append("(e.session = ? OR e.session LIKE ?)")
             args += [session, session.replace("%", "") + "%"]
@@ -1222,8 +1226,14 @@ class Log(Store):
                 f"WHERE {SELF} AND (({_ID.format('x')} IS NOT NULL AND {_ID.format('x')} = {_ID.format('e')}) "
                 "OR (x.seq = e.seq - 1 AND x.session IS e.session))))")
 
+    # What people said outranks what tools printed, when they match about as well: the question and its answer are
+    # usually in the talk, and a long command or output matches many words by its size alone (bm25 is negative:
+    # more weight, better)
+    TALK = ("(CASE e.kind WHEN 'user' THEN 1.6 WHEN 'assistant' THEN 1.4 WHEN 'summary' THEN 1.2 WHEN 'tool_call' "
+            "THEN 0.9 WHEN 'system' THEN 0.8 ELSE 0.7 END)")
+
     def search(self, query: str, n: int = 10, session=None, kinds=None, since=None, until=None,
-               everything: bool = False) -> list[dict]:
+               everything: bool = False, agent=None, who=None) -> list[dict]:
         """Ranked events for `query` (every word first; any word if that finds nothing), newest first among equals,
         each with a snippet; filtered by session, kinds, and a time range (since / until: "2026-12-01", "... 14:00").
         Its sources are synced first, so it's never behind. Searches of the log itself are left out unless
@@ -1232,8 +1242,11 @@ class Log(Store):
         con = self._con(create=False)
         if not con:
             return []
-        where, args = self._where(session, kinds, since, until)
+        where, args = self._where(session, kinds, since, until, agent, who)
         where += "" if everything else self.NOT_SELF
+        words = re.findall(r"[\w@$]+", query)                    # a question's filler words ("why did the") match
+        meant = [w for w in words if w.lower() not in STOPWORDS]  # everything: searched for only when that's all there is
+        query = " ".join(meant or words)
         with closing(con):
             for op in ("AND", "OR"):
                 q = fts_query(query, op)
@@ -1242,7 +1255,7 @@ class Log(Store):
                 rows = con.execute(
                     "SELECT e.seq, e.at, e.session, e.agent, e.kind, e.who, snippet(events_fts, 0, '[', ']', ' ... ', 18) "
                     f"FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ?{where} "
-                    "ORDER BY bm25(events_fts, 1.0, 0.5, 0.5), e.seq DESC LIMIT ?", [q, *args, n]).fetchall()
+                    f"ORDER BY bm25(events_fts, 1.0, 0.5, 0.5) * {self.TALK}, e.seq DESC LIMIT ?", [q, *args, n]).fetchall()
                 if rows:
                     break
         return [dict(zip(("seq", "at", "session", "agent", "kind", "who", "snippet"), r)) for r in rows]
@@ -1277,6 +1290,75 @@ class Log(Store):
             down = con.execute(f"SELECT {cols} FROM events WHERE session IS ? AND seq >= ? ORDER BY seq LIMIT ?",
                                (hit[0], seq, after + 1)).fetchall()
         return [dict(zip(LOG_FIELDS, r)) for r in list(reversed(up)) + down]
+
+    def recent(self, n: int = 10, kinds=("user", "assistant"), session=None, agent=None) -> list[dict]:
+        """The latest events, oldest of them first: by default what was said (people and agents), word for word.
+        Where was I? What did they last ask for?"""
+        self.sync()
+        con = self._con(create=False)
+        if not con:
+            return []
+        where, args = self._where(session, kinds, agent=agent)
+        with closing(con):
+            rows = con.execute(f"SELECT {', '.join('e.' + f for f in LOG_FIELDS)} FROM events e WHERE 1{where}"
+                               f"{self.NOT_SELF} ORDER BY e.seq DESC LIMIT ?", [*args, n]).fetchall()
+        return [dict(zip(LOG_FIELDS, r)) for r in reversed(rows)]
+
+    # A file written whole: Claude Code's Write ({file_path, content}), hobkin's write_file ({path, content}), or a
+    # shell heredoc (cat > FILE <<'EOF' ... EOF); edited after: Edit ({file_path, old_string, new_string, replace_all})
+    # or edit_file ({path, old_text, new_text, replace_all})
+    HEREDOC = re.compile(r"cat\s*>\s*(['\"]?)(?P<path>[^\s'\"<>|;&]+)\1\s*<<-?\s*(['\"]?)(?P<tag>\w+)\3[^\n]*\n(?P<body>.*?)\n(?P=tag)\s*(?:\n|$)", re.S)
+
+    def file(self, path: str) -> dict | None:
+        """A file as the log last saw it: the last time it was written whole (Write, write_file, or a heredoc), then
+        every edit made to it since, in order. {"path", "text", "written" (seq), "edits" (seqs applied), "stopped"
+        (an edit that no longer fit, if one didn't: the text is as it was before it)}; None if it was never written
+        whole here. `path` can be the end of one (`quick.py`, `hob080/quick.py`)."""
+        self.sync()
+        con = self._con(create=False)
+        if not con:
+            return None
+        tail = path.strip()
+        ends = lambda p: bool(p) and (p == tail or p.endswith("/" + tail.lstrip("/"))    # asked for the end of it,
+                                      or tail.endswith("/" + p.lstrip("./")))              # or written by a shorter name
+        with closing(con):
+            name = tail.rstrip("/").rsplit("/", 1)[-1]           # (written as `cat > quick.py`, after a cd: its name)
+            rows = con.execute("SELECT seq, who, text, data FROM events WHERE kind = 'tool_call' AND (text LIKE ? OR "
+                               "data LIKE ?) ORDER BY seq", (f"%{name}%", f"%{name}%")).fetchall()
+        whole, edits, mentions = None, [], []
+        for seq, who, text, data in rows:
+            if re.search(r"(lorewell|lore\.py)\S*\s+log\s", text or ""):
+                continue                                  # searching the log for it isn't touching it
+            try:
+                inp = (json.loads(data) or {}).get("input") or {} if data else {}
+            except ValueError:
+                inp = {}
+            target = inp.get("file_path") or inp.get("path")
+            if isinstance(inp.get("content"), str) and ends(target):
+                whole, edits = (seq, target, inp["content"]), []
+            elif "old_string" in inp or "old_text" in inp:
+                if ends(target) and whole:
+                    edits.append((seq, inp))
+            else:
+                hit = False
+                for m in self.HEREDOC.finditer(text or ""):
+                    if ends(m.group("path")):
+                        whole, edits, mentions, hit = (seq, m.group("path"), m.group("body") + "\n"), [], [], True
+                if not hit and whole:
+                    mentions.append(seq)                  # touched some other way (a script, sed): can't be replayed
+        if not whole:
+            return None
+        seq0, full, body = whole
+        done, stopped = [], None
+        for seq, inp in edits:
+            old, new = inp.get("old_string", inp.get("old_text")), inp.get("new_string", inp.get("new_text", ""))
+            if not old or old not in body:
+                stopped = seq
+                break
+            body = body.replace(old, new) if inp.get("replace_all") else body.replace(old, new, 1)
+            done.append(seq)
+        return {"path": full, "text": body, "written": seq0, "edits": done, "stopped": stopped,
+                "unreplayed": [m for m in mentions if not stopped or m < stopped]}
 
     def query(self, sql: str, n: int = 50) -> tuple[list[str], list[tuple], bool]:
         """Read-only SQL over `events` (seq, at, session, agent, kind, who, text, data) and the `sessions` view:
@@ -1353,7 +1435,16 @@ class Log(Store):
 
     def sync(self) -> int:
         """Read what's new in every source (each file from where the last sync stopped, from the top if it's been
-        cut back or replaced); how many events went in. Quick when nothing's changed: a stat a file."""
+        cut back or replaced); how many events went in. Quick when nothing's changed: a stat a file. Where the log
+        can't be written (an agent sandboxed to its workspace), it's read as it is: 0."""
+        try:
+            return self._sync()
+        except sqlite3.OperationalError as e:
+            if "readonly" in str(e) or "read-only" in str(e) or "unable to open" in str(e):
+                return 0
+            raise
+
+    def _sync(self) -> int:
         srcs = self.sources()
         if not srcs:
             return 0
@@ -1381,6 +1472,27 @@ class Log(Store):
                         con.execute("INSERT OR REPLACE INTO synced (path, inode, offset, at) VALUES (?,?,?,?)",
                                     (str(path), st.st_ino, start + end, self._stamp()))
         return added
+
+
+def hobkin_history(home) -> "Log":
+    """A hobkin home's history, set up and kept up: the log (HOME/_shared/history.log.db) reading every agent's out
+    logs, and the history skill in HOME/_shared/skills/history, where every hobkin there finds it. hobkin calls this
+    when it finds lorewell installed; calling it again changes nothing (the skill is rewritten only when this
+    lorewell's differs). Syncing is the caller's: hobkin syncs before it deletes old archives, so nothing goes unread."""
+    home = Path(home).expanduser().resolve()
+    log = Log(home / "_shared" / "history.log.db")
+    if ("hobkin", str(home)) not in log.sources():
+        log.add_source("hobkin", home)
+    folder = home / "_shared" / "skills" / "history"
+    text = log_skill_md(log.path.resolve())
+    try:
+        same = ((folder / "SKILL.md").read_text(encoding="utf-8") == text
+                and (folder / "lore.py").read_bytes() == Path(__file__).resolve().read_bytes())
+    except OSError:
+        same = False
+    if not same:
+        skill_folder(folder.parent, "history", text)
+    return log
 
 
 def message_events(role: str, content, base: dict) -> list[dict]:
@@ -1416,10 +1528,14 @@ class HobkinOut:
 
     @staticmethod
     def files(root: Path):
-        for d in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))) if root.is_dir() else []:
-            yield from sorted((d / "archive").glob("out-*.log")) if (d / "archive").is_dir() else []
-            if (d / "out").is_file():
-                yield d / "out"
+        """Every agent's out logs, archived then live, and its brownies' (their homes are in its brownies/)."""
+        def agents(home):
+            return sorted(p for p in home.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))) if home.is_dir() else []
+        for d in agents(root):
+            for a in [d] + agents(d / "brownies"):
+                yield from sorted((a / "archive").glob("out-*.log")) if (a / "archive").is_dir() else []
+                if (a / "out").is_file():
+                    yield a / "out"
 
     @classmethod
     def events(cls, path: Path, text: str, offset: int) -> list[dict]:
@@ -1543,11 +1659,29 @@ def cmd_log(args) -> str:
         return "\n".join(f"{f}: {lg.import_messages(f, session=a.session, agent=a.agent)} events" for f in a.files)
     if a.gcmd == "search":
         hits = lg.search(" ".join(a.query), a.n, session=a.session, kinds=a.kind, since=when_from(a.since),
-                         until=when_from(a.until), everything=a.all)
+                         until=when_from(a.until), everything=a.all, agent=a.agent, who=a.who)
         return "\n".join(log_line(h) for h in hits) or f"nothing for {' '.join(a.query)!r}"
     if a.gcmd == "read":
         rows = lg.around(a.start) if a.around else lg.read(a.start, a.end, session=a.session, n=a.n)
         return "\n\n".join(log_line(e, None if a.full else 2000, lines=True) for e in rows) or "no events there"
+    if a.gcmd == "recent":
+        rows = lg.recent(a.n, a.kind or ("user", "assistant"), session=a.session, agent=a.agent)
+        return "\n\n".join(log_line(e, 1500, lines=True) for e in rows) or "nothing yet"
+    if a.gcmd == "file":
+        f = lg.file(a.file_path)
+        if not f:
+            return f"{a.file_path} was never written whole here (Write, write_file, or a heredoc)"
+        note = (f"(#{f['written']} wrote {f['path']}" + (f", then {len(f['edits'])} edits up to #{f['edits'][-1]}" if f["edits"] else "")
+                + (f"; the edit at #{f['stopped']} no longer fits, so this is the file before it" if f["stopped"] else "")
+                + ")")
+        if f["unreplayed"]:
+            seqs = ", ".join(f"#{m}" for m in f["unreplayed"][-8:])
+            note += (f"\n(later commands mention it too ({seqs}): if one changed it (a script, sed), that change isn't in "
+                     "this; read them)")
+        if a.out:
+            Path(a.out).expanduser().write_text(f["text"], encoding="utf-8")
+            return f"wrote {a.out} {note}"
+        return f["text"] + f"\n{note}"
     if a.gcmd == "query":
         cols, rows, more = lg.query(" ".join(a.sql), a.n)
         cell = lambda v: clip_line(str(v), 200) if v is not None else ""
@@ -1580,7 +1714,7 @@ def cmd_log(args) -> str:
     if a.gcmd == "skill":
         folder = skill_folder(install_dir(a), "history", log_skill_md(lg.path.resolve()))
         return f"installed the history skill: {folder}"
-    raise LoreError("log PATH append|import|search|read|query|describe|sessions|source|sync|skill")
+    raise LoreError("log PATH append|import|search|recent|read|file|query|describe|sessions|source|sync|skill")
 
 
 # ---- install: the skill folder any skill-reading agent uses (hobkin, Claude Code): SKILL.md, lore.py, the lore
@@ -1750,9 +1884,13 @@ def log_skill_md(path: Path) -> str:
         f"    {run} COMMAND ...", "",
         "## Commands", "",
         "| Command | What it gives |", "| --- | --- |",
-        "| `search WORDS [--since 2d] [--until ...] [--session S] [--kind K]` | Ranked events with snippets "
+        "| `search WORDS [--since 2d] [--session S] [--kind K] [--agent A] [--who TOOL]` | Ranked events, "
+        "with snippets "
         "(`#seq time [session] kind who: ...`) |",
+        "| `recent [-n 10] [--kind K]` | The latest messages, word for word: where was I, what did they last ask |",
         "| `read SEQ --around` | That event with what led up to it and what came of it, word for word |",
+        "| `file PATH [--out NEW]` | A file as it last was: last written whole, then its edits since (a lost "
+        "scratch file, back) |",
         "| `read SEQ [END] [--full]` | A stretch of events, in order |",
         "| `sessions [--since DATE]` | The sessions, latest first, each with how it opened |",
         "| `describe` | What's in it: how many events, from when, kinds, agents, columns |",
@@ -3421,6 +3559,14 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--since", help="from this time on: 2026-12-01, 2026-12-01 14:00, or ago: 90m, 6h, 2d, 1w")
     x.add_argument("--until", help="up to this time (the same forms)")
     x.add_argument("--all", action="store_true", help="searches of the log itself too (left out by default)")
+    x.add_argument("--agent", help="this agent's events only"); x.add_argument("--who", help="this tool's (or person's) only")
+    x = gsub.add_parser("recent", help="the latest events, oldest first: what was said lately, word for word")
+    x.add_argument("-n", type=int, default=10)
+    x.add_argument("--kind", action="append", help="these kinds (default: user and assistant)")
+    x.add_argument("--session"); x.add_argument("--agent")
+    x = gsub.add_parser("file", help="a file as the log last saw it: last written whole, then its edits since")
+    x.add_argument("file_path", metavar="PATH", help="the file, or the end of its path (quick.py)")
+    x.add_argument("--out", help="write it here instead of printing it")
     x = gsub.add_parser("read", help="events from SEQ (to END), verbatim; --around: what led up to it and came of it")
     x.add_argument("start", type=int)
     x.add_argument("end", type=int, nargs="?")

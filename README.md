@@ -311,7 +311,9 @@ lorewell log FILE source add hobkin ~/.hobkins               # read every hobkin
 lorewell log FILE source add claude-code ~/.claude/projects  # and Claude Code's session transcripts
 lorewell log FILE skill                     # the history skill, for the agent that's here (hobkin, Claude Code)
 lorewell log FILE search billing cron --since 2d       # ranked events, with snippets (2d, 6h, or a date)
+lorewell log FILE recent                    # the latest messages, word for word: where was I?
 lorewell log FILE read 4182 --around        # what led up to event 4182 and what came of it, verbatim
+lorewell log FILE file scratch/quick.py --out quick.py   # a file back: last written whole, then its edits
 lorewell log FILE query "SELECT kind, COUNT(*) FROM events WHERE session LIKE 'b874%' GROUP BY kind"
 lorewell log FILE describe                  # events, sessions, time span, kinds, agents, columns
 lorewell log FILE sessions                  # latest first, each with how it opened
@@ -330,15 +332,26 @@ agents changes: hobkin keeps writing its out logs and Claude Code its transcript
 - **Claude Code:** every session's transcript, each message in full, with its time; a subagent's work is a session of
   its own (`SESSION/AGENT`), a compaction's summary is kind `summary` (not someone's words), a notification
   `system`, and the harness's own bookkeeping lines are left out. Thinking isn't kept.
-- **hobkin deletes archives after 30 days:** if no search reads its log for that long, run `lorewell log FILE sync`
-  from cron (daily is plenty) so nothing's lost before it's read.
+- **With hobkin, there's nothing to do.** Install lorewell beside it (`pip install "hobkin[lore]"`) and each hobkin,
+  as it starts, calls `lorewell.hobkin_history(HOME)`: the log (`_shared/history.log.db`) reading every hobkin's
+  out logs, brownies' too, and the history skill in `_shared/skills`, which every hobkin there is offered. It's
+  caught up in the background, and before hobkin deletes an old archive it reads it in, so nothing goes unread
+  (no cron). A hobkin in safe mode can't write the log, so its searches read it as it stands.
 - **The history skill** (`log FILE skill`) is a standard skill folder with this log's path written in: any
   skill-reading agent searches its past with it, no change to the agent.
 
-**Made for searching, by searching it.** Searching the log is itself logged; left in, every search would find the
-searches before it. So a search leaves out calls to the log and what they printed (`--all` puts them back). Session
-ids show as their first 8 characters, which `--session` takes. `read` keeps an event's lines (code reads as code);
-`search` keeps each hit to a line.
+**Made for searching, by searching it.** These came of using a log on a real history:
+- **Questions in plain words:** a question's filler words ("why did the") are left out of the search, and what people
+  said outranks what tools printed when they match about as well (a long command matches many words by its size).
+- **Searches leave themselves out:** searching the log is itself logged, and left in every search would find the ones
+  before it. Calls to the log and what they printed are left out (`--all` puts them back).
+- **`recent`:** after a compaction, or a break, the latest messages as they were said.
+- **`file PATH`:** a file as it last was, rebuilt from the log: the last time it was written whole (an agent's write
+  tool, or a heredoc), then each edit since, in order. For a scratch file that's gone. It says so when an edit no
+  longer fits, and when later commands touched the file some other way (a script, sed) that can't be replayed.
+- **Filters:** `--session` (the start of a name), `--kind`, `--agent`, `--who` (a tool or a person), `--since 2d`.
+- Session ids show as their first 8 characters; `read` keeps an event's lines (code reads as code), `search` a line a
+  hit.
 
 - **Append-only, for real.** Events can't be changed or taken out: the database refuses (triggers), whoever asks.
   Each event has a `seq`, a time, its session and agent, its `kind` and `who`, its `text` and any JSON `data`.
@@ -352,8 +365,8 @@ ids show as their first 8 characters, which `--session` takes. `read` keeps an e
 - **Only its owner reads it** (mode 600), like every file lorewell writes for agents.
 - **Distilled facts can point back.** A living lore topic's `--source` can name where it came from (`log FILE#4182`),
   so a fact that looks stale can be checked against what was actually said.
-- From Python: `lorewell.Log(path)` with `append`, `extend`, `import_messages`, `add_source`, `sync`, `search`, `read`,
-  `around`, `query`, `describe` and `sessions`.
+- From Python: `lorewell.Log(path)` with `append`, `extend`, `import_messages`, `add_source`, `sync`, `search`, `recent`,
+  `read`, `around`, `file`, `query`, `describe` and `sessions`; `lorewell.hobkin_history(home)` sets a hobkin home up.
 
 Notes, living lores and logs are the three kinds of file agents keep, and they share one base (`Store`): created
 when first written, its schema made once, owner-only, every write redacted.

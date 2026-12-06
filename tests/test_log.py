@@ -263,6 +263,82 @@ class SourcesTest(unittest.TestCase):
         self.assertTrue((self.root / "skills" / "history" / "lore.py").exists())
 
 
+class FindingTest(unittest.TestCase):
+    """What came of using a log on a real history: questions in plain words, talk first, recent, files back."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = lorewell.Log(Path(self.tmp.name) / "h.log.db")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_plain_questions_and_talk_first(self):
+        self.log.extend([
+            {"kind": "tool_call", "who": "Bash", "text": "grep -rn 'free model' lookout/config.json lookout/notes.md"},
+            {"kind": "user", "text": "use the free model for the lookout, it's only reviewing"},
+            {"kind": "tool_result", "text": "lookout: free model, the free tier, free free free"}])
+        hits = self.log.search("why did we give the lookout the free model")
+        self.assertEqual(hits[0]["seq"], 2, hits)                    # filler words out; what was said first
+
+    def test_filters_and_recent(self):
+        self.log.extend([{"kind": "user", "text": "deploy it", "agent": "ana"}, {"kind": "user", "text": "deploy it too", "agent": "bo"},
+                         {"kind": "tool_call", "who": "Write", "text": "{}", "agent": "ana"},
+                         {"kind": "assistant", "text": "deployed", "agent": "ana"}])
+        self.assertEqual([h["seq"] for h in self.log.search("deploy", agent="bo")], [2])
+        self.assertEqual([e["seq"] for e in self.log.recent(2)], [2, 4])           # said, not done; oldest first
+        self.assertEqual([e["seq"] for e in self.log.recent(5, agent="ana")], [1, 4])
+
+    def test_a_file_back(self):
+        w = lambda **i: {"kind": "tool_call", "who": "Write", "text": json.dumps(i), "data": {"input": i}}
+        e = lambda **i: {"kind": "tool_call", "who": "Edit", "text": json.dumps(i), "data": {"input": i}}
+        self.log.extend([
+            w(file_path="/w/old/run.py", content="print(0)\n"),
+            w(file_path="/w/tools/run.py", content="x = 1\nprint(x)\n"),
+            e(file_path="/w/tools/run.py", old_string="x = 1", new_string="x = 2"),
+            {"kind": "tool_call", "who": "Bash", "text": "sed -i s/print/log/ /w/tools/run.py"},
+            e(file_path="/w/tools/run.py", old_string="print(x)", new_string="print(x * 2)"),
+            {"kind": "tool_call", "who": "Bash", "text": "cd /w/scratch && cat > quick.sh <<'EOF'\necho hi\nEOF\nbash quick.sh"},
+            {"kind": "tool_call", "who": "Bash", "text": 'python3 lore.py log h.db file run.py'}])
+        f = self.log.file("tools/run.py")
+        self.assertEqual((f["text"], f["written"], f["edits"], f["unreplayed"]), ("x = 2\nprint(x * 2)\n", 2, [3, 5], [4]))
+        self.assertEqual(self.log.file("scratch/quick.sh")["text"], "echo hi\n")       # a heredoc, written as quick.sh
+        self.log.append("tool_call", "", who="Edit", data={"input": {"file_path": "/w/tools/run.py", "old_string": "nope",
+                                                                     "new_string": "x"}})
+        self.assertEqual(self.log.file("tools/run.py")["stopped"], 8)
+        self.assertIsNone(self.log.file("never.py"))
+
+    def test_hobkin_history_sets_itself_up(self):
+        home = Path(self.tmp.name) / "hobkins"
+        (home / "ana").mkdir(parents=True)
+        (home / "ana" / "out").write_text("2026-12-06 09:00:00 frank> remember the blue binder\n")
+        log = lorewell.hobkin_history(home)
+        skill = home / "_shared" / "skills" / "history" / "SKILL.md"
+        self.assertTrue(skill.exists() and str(log.path.resolve()) in skill.read_text())
+        self.assertEqual(log.sources(), [("hobkin", str(home.resolve()))])
+        stamp = skill.stat().st_mtime_ns
+        lorewell.hobkin_history(home)                                   # again: nothing changes
+        self.assertEqual((log.sources(), skill.stat().st_mtime_ns), ([("hobkin", str(home.resolve()))], stamp))
+        self.assertEqual(log.search("blue binder")[0]["who"], "frank")
+        skill.write_text("an older version's")
+        lorewell.hobkin_history(home)                                   # an upgraded lorewell: the skill follows
+        self.assertIn("name: history", skill.read_text())
+
+    def test_a_log_it_cant_write_is_still_searched(self):
+        home = Path(self.tmp.name) / "hobkins"
+        (home / "ana").mkdir(parents=True)
+        (home / "ana" / "out").write_text("2026-12-06 09:00:00 frank> the green door\n")
+        log = lorewell.hobkin_history(home)
+        log.sync()
+        with open(home / "ana" / "out", "a") as f:
+            f.write("2026-12-06 09:01:00 frank> the red door\n")
+        os.chmod(log.path, 0o400)                                        # as an agent sandboxed to its workspace sees it
+        try:
+            self.assertEqual(log.search("green door")[0]["seq"], 1)
+        finally:
+            os.chmod(log.path, 0o600)
+
+
 class StoresTest(unittest.TestCase):
     """Notes, living lores and logs share one base: a schema made once, created when written, owner-only, redacted."""
 
