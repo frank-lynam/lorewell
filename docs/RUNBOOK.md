@@ -163,6 +163,31 @@ config's `operations`) and test again. Don't continue until `ws test` passes.
 Commit the workspace setup (`.lore-workspace/config.json`, `.gitignore`, `.vscode/tasks.json`). The
 manifest, base copies and conflicts are per developer and are ignored by git on purpose.
 
+## Step 6b: the team's own code as a lore
+
+The model knows little PeopleCode: the team's own code is the best reference it has. `lorewell code` makes a
+lore of it, with no model, from any folder of their code: the workspace's `src/` after a pull, or whatever
+another export tool wrote. It needn't be a git repo. Save these patterns as `peoplecode-patterns.json` (an
+event's file, with no `Function` in it, becomes one symbol on its own, named by its file):
+
+```json
+{".pcode": [{"kind": "function", "re": "(?i)^\\s*Function\\s+(?P<name>\\w+)\\s*\\("},
+            {"kind": "class", "re": "(?i)^\\s*class\\s+(?P<name>\\w+)"},
+            {"kind": "method", "re": "(?i)^\\s*method\\s+(?P<name>\\w+)\\s*$"}]}
+```
+
+(Use the extension their files have; add one key per extension.) Then:
+
+```sh
+lorewell code ~/repos/peoplesoft/src --name SITE --patterns peoplecode-patterns.json -o SITE-code.lore.db
+lorewell --lore SITE-code.lore.db cheatsheet      # "Most used here: SQLExec, MsgGet, ..."
+lorewell install SITE-code.lore.db
+```
+
+Success: a line with the files, symbols, references and idioms it found, then `installed: ...`. Rebuild it
+after a big pull (it takes seconds). History comes from git when the folder is in a repo, else from the
+workspace's pull record; `--history "CMD {path}"` uses any command that prints a file's history instead.
+
 ## Step 7: daily work
 
 All commands run inside the repo (`lore.py` is `~/.claude/skills/pstools-lore/lore.py`; VS Code has the same
@@ -178,7 +203,8 @@ commands under **Terminal → Run Task**: `lore: ...`).
 
 Then commit with git as usual. When writing PeopleCode, look things up in the PeopleCode lore first
 (`python3 ~/.claude/skills/peoplecode-lore/lore.py symbol NAME`); Claude Code does this on its own once the
-skills are installed.
+skills are installed. For how *this team* writes it, look in their code lore first:
+`search WORDS` for the closest existing code, `examples --symbol SQLExec` for their uses of a built-in.
 
 ## Step 8 (optional): testing PeopleSoft pages with Playwright
 

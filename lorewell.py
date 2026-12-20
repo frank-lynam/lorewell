@@ -51,9 +51,10 @@ Standard library only; Python 3.9+. See README.md for the pack source format.
 
 from __future__ import annotations
 
-__version__ = "0.8.1"
+__version__ = "2026.12.20"
 
 import argparse
+import ast
 import base64
 import difflib
 import hashlib
@@ -90,6 +91,7 @@ from pathlib import Path
 #   build         any documentation -> a pack source, with a model: gather, chunk, distill, verify, finish
 #   review        a local web page to review a built pack source, entry by entry, beside the source it cites
 #   workspace     code that lives in a database, in a git repo: pull, status, deploy (conflict-checked), validate
+#   code          a code base -> a pack source, no model: its definitions, who refers to them, its idioms
 #   mcp           the lookups as an MCP server over stdio (VS Code, Cursor, Claude Desktop, any MCP client)
 #   command line  argument parsing, main
 
@@ -100,7 +102,7 @@ SCHEMA_VERSION = 1      # a lore of another version is rebuilt from its source, 
 PAGE_LINES = 80         # `show` gives this many lines at a time
 BODY_LINES = 40         # longest body `symbol`/`tool`/`examples` print before pointing at `show`
 SYMBOL_KINDS = ("function", "method", "class", "property", "event", "keyword", "operator", "statement", "type",
-                "variable", "constant", "directive", "builtin", "other")
+                "variable", "constant", "directive", "builtin", "procedure", "object", "other")
 
 SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
@@ -3267,6 +3269,273 @@ def ws_test(ws: Workspace, otype: str | None, log=print) -> bool:
     return ok
 
 
+# ---- code: a code base -> a pack source, mechanically (no model): its own code as the reference
+
+CODE_PATTERNS = {      # how definitions look, per file extension; --patterns adds or replaces any (Python uses ast)
+    ".js": [{"kind": "function", "re": r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*(?P<name>[A-Za-z_$][\w$]*)\s*\("},
+            {"kind": "function", "re": r"^\s*(?:export\s+)?(?:const|let|var)\s+(?P<name>[A-Za-z_$][\w$]*)\s*=\s*"
+                                       r"(?:async\s*)?(?:function|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"},
+            {"kind": "class", "re": r"^\s*(?:export\s+)?class\s+(?P<name>[A-Za-z_$][\w$]*)"},
+            {"kind": "method", "re": r"^\s{2,}(?:async\s+)?(?P<name>[A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{\s*$"}],
+}
+CODE_SKIP = re.compile(r"(^|/)(\.git|node_modules|\.venv|venv|__pycache__|dist|build|\.lore-workspace|\.build)(/|$)")
+CODE_DOCS = (".md", ".txt", ".rst")
+CODE_TESTS = re.compile(r"(^|/)tests?(/|_)|_test\.|\.test\.|\.spec\.")
+CODE_NOT_NAMES = {"if", "for", "while", "switch", "catch", "return", "function", "and", "or", "not", "elif", "in",
+                  "with", "print", "else", "then", "when", "do", "end", "new", "typeof", "super", "self", "this", "except",
+                  "assert", "yield", "raise", "await", "lambda", "del", "is", "case", "sizeof", "elseif", "until"}
+CODE_COMMENT = ("#", "//", "/*", "*", "--", "REM ", "rem ")
+
+
+def _run(argv: list[str], cwd: Path) -> str:
+    try:
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def code_pack(root: Path, out: Path, patterns: dict | None = None, history: str | None = None,
+              name: str | None = None, log=print) -> dict:
+    """A pack source (in `out`) for the code under `root`, derived without a model, so an agent writing new code
+    looks first at how this code base already does it. Any folder works: a git repo, or code pulled from a
+    database (a workspace's ROOT/TYPE/NAME.EXT). Symbols: Python's by ast, other languages' by `patterns`
+    ({".ext": [{"kind", "re" with (?P<name>)}]}: data, so a language needs no code here); a code file with no
+    definitions found is one symbol itself, kind "object", named by its file name (a database object is one
+    file). Each symbol says where it is, its doc comment, its body and who refers to it (a word scan: cheap,
+    good enough). Uses in tests become examples. "Idioms": what the code calls but doesn't define (the
+    language's built-ins, the platform's API), ranked by use, three real examples each: the team's way of
+    writing it, counted rather than guessed. History per file: `history` (a command, {path} filled in), else
+    git when it's a repo, else the workspace manifest's pull record, else none."""
+    root = root.resolve()
+    pats = dict(CODE_PATTERNS)
+    pats.update(patterns or {})
+    for ext, ps in pats.items():
+        for p in ps:
+            if p.get("kind") not in SYMBOL_KINDS or "(?P<name>" not in p.get("re", ""):
+                raise LoreError(f"patterns {ext}: each needs a kind ({', '.join(SYMBOL_KINDS)}) and an re "
+                                "with (?P<name>...)")
+            p["_re"] = re.compile(p["re"])
+    exts = (".py",) + CODE_DOCS + tuple(pats)
+    files = sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
+                   if p.is_file() and p.suffix in exts and not CODE_SKIP.search(p.relative_to(root).as_posix()))
+    if not files:
+        raise LoreError(f"no code under {root} (looked for {', '.join(exts)}; --patterns adds a language)")
+    in_git = _run(["git", "rev-parse", "--is-inside-work-tree"], root).strip() == "true"
+    ws, manifest = None, {}
+    for d in [root, *root.parents]:
+        if (d / WS_DIR / "manifest.json").exists():
+            ws = d
+            try:
+                manifest = json.loads((d / WS_DIR / "manifest.json").read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+            break
+
+    def file_history(f: str) -> str:
+        if history:
+            return _run([w.replace("{path}", f) for w in shlex.split(history)], root).strip()[:3000]
+        if in_git:
+            return _run(["git", "log", "-n", "12", "--format=%h %ad %an: %s", "--date=short", "--", f], root).strip()
+        m = manifest.get((root / f).relative_to(ws).as_posix()) if ws else None
+        return f"pulled from the database {m.get('at', '')} ({m.get('type', '')} {m.get('name', '')})" if m else ""
+
+    srcs: dict[str, list[str]] = {}
+    syms: dict[tuple, dict] = {}
+    defs_in: dict[str, list] = {}
+
+    def add(f, full, kind, sig, doc, a, b):
+        lines = srcs[f][a - 1:b]
+        body = "\n".join(lines[:80]) + ("\n..." if len(lines) > 80 else "")
+        fence = Path(f).suffix.lstrip(".")
+        doc = doc.strip()
+        syms[(full, kind)] = {"name": full, "kind": kind, "signature": sig[:240], "summary": doc.split("\n\n")[0][:400],
+                              "body": f"{f}:{a}-{b}\n\n" + (doc + "\n\n" if doc else "") + f"```{fence}\n{body}\n```",
+                              "section": f, "source": f"{f}:{a}"}
+        defs_in.setdefault(f, []).append((a, full, kind))
+
+    for f in files:
+        text = (root / f).read_text(encoding="utf-8", errors="replace")
+        srcs[f] = text.splitlines()
+        ext = Path(f).suffix
+        if ext == ".py":
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                continue
+
+            def walk(node, cls=None):
+                for n in ast.iter_child_nodes(node):
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        kind = "class" if isinstance(n, ast.ClassDef) else ("method" if cls else "function")
+                        sig = f"class {n.name}" if kind == "class" else f"def {n.name}({ast.unparse(n.args)})"
+                        add(f, f"{cls}.{n.name}" if cls else n.name, kind, sig, ast.get_docstring(n) or "",
+                            n.lineno, n.end_lineno or n.lineno)
+                        if kind == "class":
+                            walk(n, n.name)
+            walk(tree)
+        elif ext in pats:
+            found = []
+            for i, line in enumerate(srcs[f], 1):
+                for p in pats[ext]:
+                    m = p["_re"].search(line)
+                    if m and m.group("name").lower() not in CODE_NOT_NAMES:
+                        found.append((i, m.group("name"), p["kind"], line.strip()))
+                        break
+            for k, (i, n, kind, sig) in enumerate(found):     # a definition runs to the next one (good enough)
+                end = found[k + 1][0] - 1 if k + 1 < len(found) else len(srcs[f])
+                above = []
+                for line in reversed(srcs[f][max(0, i - 9):i - 1]):     # the comment right above it is its doc
+                    if not line.strip().startswith(CODE_COMMENT):
+                        break
+                    above.insert(0, line.strip().lstrip("/*#-").rstrip("*/ ").strip())
+                add(f, n, kind, sig, "\n".join(above), i, end)
+            if not found:
+                add(f, Path(f).name.rsplit(".", 1)[0], "object", f, "", 1, len(srcs[f]))
+
+    # who refers to what: every word that names a symbol (methods by their last part); not its own definition
+    by_short: dict[str, list] = {}
+    for key in syms:
+        by_short.setdefault(key[0].split(".")[-1], []).append(key)
+    word = re.compile(r"[A-Za-z_$][\w$.]*")
+    refs: dict[tuple, set] = {}
+    in_tests: dict[tuple, list] = {}
+    for f, lines in srcs.items():
+        if f.endswith(CODE_DOCS):
+            continue
+        owners = sorted(defs_in.get(f, []))
+        for i, line in enumerate(lines, 1):
+            s = line.strip()
+            if not s or s.startswith(CODE_COMMENT):
+                continue
+            hit = set()
+            for w in word.findall(line):
+                for part in {w, w.split(".")[-1]}:
+                    hit.update(by_short.get(part, ()))
+            for key in hit:
+                if syms[key]["source"] == f"{f}:{i}":
+                    continue
+                where = next((o for a, o, k in reversed(owners) if a <= i), Path(f).name)
+                if where == key[0]:
+                    continue
+                refs.setdefault(key, set()).add((where, f, i))
+                if CODE_TESTS.search(f):
+                    in_tests.setdefault(key, []).append((f, i))
+
+    def around(f, i, before=4, after=3):
+        lines = srcs[f]
+        return "\n".join(lines[max(0, i - 1 - before):min(len(lines), i + after)])
+
+    examples = []
+    names = {k[0] for k in syms}
+    for key, s in syms.items():
+        rs = sorted(refs.get(key, ()), key=lambda r: (r[1], r[2]))
+        s["see"] = sorted({w for w, f, i in rs if w in names and w != key[0]})[:25]
+        if rs:
+            s["body"] += f"\n\nReferred to from {len(rs)} places: " + "; ".join(f"{w} ({f}:{i})" for w, f, i in rs[:40])
+        used = set()
+        for f, i in in_tests.get(key, []):
+            if len(used) == 3 or (f, i // 20) in used:
+                continue
+            used.add((f, i // 20))
+            examples.append({"id": f"use-{key[0]}-{len(used)}", "title": f"{key[0]} in a test: {f}:{i}",
+                             "code": around(f, i), "symbols": [key[0]], "notes": f"{f}:{i}"})
+
+    # idioms: what it calls but doesn't define, ranked by use (three calls, or in two files), with real examples
+    # how a call is counted: func, Module.func and module.func as written (a Python module: one the file imports);
+    # a method on a value as .method, whatever the value was called (&rec.GetField, self.save, x().y)
+    call = re.compile(r"(?<![\w$&@.])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\(|\.([A-Za-z_$][\w$]*)\s*\(")
+    imported = re.compile(r"^\s*(?:import|from)\s+([\w.]+)")
+    short_names = set(by_short)
+    calls: dict[str, list] = {}
+    for f, lines in srcs.items():
+        if f.endswith(CODE_DOCS) or CODE_TESTS.search(f):
+            continue
+        mods = {m.group(1).split(".")[0] for m in map(imported.match, lines) if m}
+        for i, line in enumerate(lines, 1):
+            if line.strip().startswith(CODE_COMMENT):
+                continue
+            for whole, method in set(call.findall(line)):
+                parts = (whole or method).split(".")
+                if parts[-1] in short_names or parts[-1].lower() in CODE_NOT_NAMES or len(parts[-1]) < 3:
+                    continue
+                if method or len(parts) == 2 and not (parts[0][0].isupper() or parts[0] in mods):
+                    n = "." + parts[-1]
+                else:
+                    n = whole
+                calls.setdefault(n, []).append((f, i))
+    idioms = sorted(((n, at) for n, at in calls.items() if len(at) >= 3 or len({f for f, i in at}) > 1), key=lambda x: (-len(x[1]), x[0]))
+    for n, at in idioms[:300]:
+        nfiles = len({f for f, i in at})
+        syms[(n, "builtin")] = {"name": n, "kind": "builtin", "signature": f"{n}(...)",
+                                "summary": f"called {len(at)} times in {nfiles} files here",
+                                "body": f"How this code calls {n}: {len(at)} times in {nfiles} files.\n\n"
+                                        + "\n".join(f"- {f}:{i}: {srcs[f][i - 1].strip()[:160]}" for f, i in at[:25])
+                                        + f"\n\nExamples: examples --symbol {n}",
+                                "section": "idioms", "source": f"{at[0][0]}:{at[0][1]}", "see": []}
+        seen_files = []
+        for f, i in at:
+            if f not in seen_files:
+                seen_files.append(f)
+                examples.append({"id": f"idiom-{n}-{len(seen_files)}", "title": f"{n} as written here: {f}:{i}",
+                                 "code": around(f, i, 6, 5), "symbols": [n], "notes": f"one of {len(at)} calls to {n} here"})
+            if len(seen_files) == 3:
+                break
+
+    sections = [{"id": "idioms", "title": "Idioms: what this code calls most",
+                 "body": "What the code calls that it doesn't define (the language's built-ins, the platform's API), "
+                         "most used first; `symbol NAME` lists the calls, `examples --symbol NAME` shows three.\n\n"
+                         + ("\n".join(f"- {n}: {len(at)} calls in {len({f for f, i in at})} files" for n, at in idioms[:100])
+                            or "(nothing called three times, or in two files)")}]
+    for f in files:
+        h = file_history(f)
+        hist = f"\n\nHistory:\n{h}" if h else ""
+        if f.endswith(CODE_DOCS):
+            parts = re.split(r"(?m)^(#{1,3} .+)$", "\n".join(srcs[f]))
+            sections.append({"id": f, "title": f, "body": (parts[0].strip()[:4000] or f) + hist, "source": f})
+            for j in range(1, len(parts) - 1, 2):
+                sections.append({"id": f"{f}#{j // 2 + 1}", "parent": f, "title": parts[j].lstrip("# ").strip(),
+                                 "body": parts[j + 1].strip()[:6000] or "(empty)", "source": f})
+            continue
+        mdoc = ""
+        if f.endswith(".py"):
+            try:
+                mdoc = ast.get_docstring(ast.parse("\n".join(srcs[f]))) or ""
+            except SyntaxError:
+                pass
+        listing = "\n".join(f"- {o} ({k}, line {a})" for a, o, k in sorted(defs_in.get(f, [])))
+        sections.append({"id": f, "title": f, "body": ((mdoc + "\n\n") if mdoc else "") + f"Defines:\n{listing}{hist}",
+                         "source": f})
+
+    name = name or root.name
+    ver = _run(["git", "rev-parse", "--short", "HEAD"], root).strip() if in_git else ""
+    out.mkdir(parents=True, exist_ok=True)
+    for fn, rows in (("symbols.jsonl", syms.values()), ("sections.jsonl", sections), ("examples.jsonl", examples)):
+        (out / fn).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "code"
+    (out / "pack.json").write_text(json.dumps({
+        "name": f"{slug}-code", "title": f"{name} (its code)", "language": f"{name}'s code",
+        "version": ver or time.strftime("%Y-%m-%d"),
+        "description": f"{name}'s own code, as reference: every definition with its body and who refers to it, the "
+                       "tests that run it, the idioms it uses most (with real examples), each file's history. Look "
+                       "here before writing code for it, and write new code the way this code is written."},
+        indent=1), encoding="utf-8")
+    top = ", ".join(n for n, at in idioms[:30]) or "(none yet)"
+    (out / "cheatsheet.md").write_text(
+        f"# {name}: its own code\n\nBefore writing code here, look at how it's already done, and match it:\n\n"
+        "- `search WORDS`: the closest existing code (comments, names, bodies)\n"
+        "- `symbol NAME`: a definition's body, where it is, and who refers to it\n"
+        "- `examples --symbol NAME`: real uses, from the tests and the code\n"
+        "- `show FILE`: what a file defines, and its history\n"
+        "- `show idioms`: what this code calls most\n\n"
+        f"Most used here: {top}\n", encoding="utf-8")
+    r = {"files": len(files), "symbols": len(syms), "references": sum(len(v) for v in refs.values()),
+         "idioms": min(len(idioms), 300), "examples": len(examples),
+         "history": "command" if history else "git" if in_git else "workspace manifest" if manifest else "none"}
+    log(f"{root}: {r['files']} files, {r['symbols']} symbols, {r['references']} references, {r['idioms']} idioms, "
+        f"{r['examples']} examples; history: {r['history']}")
+    return r
+
+
 # ---- mcp: the lookups as an MCP server (stdio), for VS Code, Cursor, Claude Desktop and any other MCP client
 
 MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")    # newest first; we answer in the client's if we know it
@@ -3430,6 +3699,15 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("src")
     c.add_argument("-o", "--out", help="where to write it (default: NAME.lore.db here)")
     c.add_argument("--no-check", action="store_true", help="don't run the examples through the check command")
+    cd = sub.add_parser("code", help="a lore of a code base's own code (no model): before writing code, see how it's done")
+    cd.add_argument("root", help="the code: a repo, or any folder (code pulled from a database: a workspace's src/)")
+    cd.add_argument("-o", "--out", help="the lore to write (default: NAME-code.lore.db here)")
+    cd.add_argument("--source", metavar="DIR", help="keep the pack source here (default: a temporary folder)")
+    cd.add_argument("--patterns", metavar="FILE", help="JSON: how definitions look per extension, for languages "
+                    'besides Python and JavaScript: {".ext": [{"kind": "function", "re": "...(?P<name>...)..."}]}')
+    cd.add_argument("--history", metavar="CMD", help="a command giving a file's history ({path} filled in), when it "
+                    "isn't a git repo (default: git, else a workspace's pull record)")
+    cd.add_argument("--name", help="what to call it (default: the folder's name)")
     i = sub.add_parser("install", help="install a lore as a skill (by default for the agent that's here)")
     i.add_argument("lore_file", metavar="LORE")
     where = i.add_mutually_exclusive_group()
@@ -3672,6 +3950,23 @@ def main(argv: list[str] | None = None) -> int:
                   f"{r['examples']} examples ({c['pass']} pass, {c['fail']} fail, {c['error']} error, "
                   f"{c['unchecked']} unchecked), {r['warnings']} warnings")
             return 1 if c["fail"] or c["error"] else 0
+        if args.cmd == "code":
+            root = Path(args.root).expanduser()
+            if not root.is_dir():
+                raise LoreError(f"no folder {root}")
+            patterns = json.loads(Path(args.patterns).read_text(encoding="utf-8")) if args.patterns else None
+            tmp = None if args.source else tempfile.TemporaryDirectory()
+            try:
+                src = Path(args.source or tmp.name)
+                code_pack(root, src, patterns, args.history, args.name)
+                name = json.loads((src / "pack.json").read_text())["name"]
+                r = compile_pack(src, Path(args.out or f"{name}.lore.db"), check=False)
+            finally:
+                if tmp:
+                    tmp.cleanup()
+            print(f"{r['lore']}: {r['sections']} sections, {r['symbols']} symbols, {r['examples']} examples"
+                  f"\n  try: lorewell --lore {r['lore']} cheatsheet\n  for agents: lorewell install {r['lore']}")
+            return 0
         if args.cmd == "install":
             folder = install(Path(args.lore_file), install_dir(args))
             print(f"installed: {folder}\n  SKILL.md, lore.py, {Path(args.lore_file).name}"

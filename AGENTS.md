@@ -2,7 +2,7 @@
 
 - **Setting it up at a site** (not changing the code): follow `docs/RUNBOOK.md`.
 - **Finding your way:** `grep -n '^# ----' lorewell.py` lists its sections (format, compile, lookup, stores,
-  notes, living, log, install, build, review, workspace, mcp, command line); the map near the top says what each holds. Keep the
+  notes, living, log, install, build, review, workspace, code, mcp, command line); the map near the top says what each holds. Keep the
   map in step.
 - **One file, standard library only:** `lorewell.py`, Python 3.9+ (no `match`, no `X | Y` outside
   annotations, no f-string quote nesting from 3.12). The same file is copied into every installed skill as
@@ -18,6 +18,8 @@
 - **Files agents keep (notes, living lores, logs) are Stores:** one base for opening, schema, owner-only mode and
   redaction. A new kind builds on it; it doesn't get its own copy. A log is append-only (the database refuses
   changes), and its `query` stays read-only (`mode=ro` and an authorizer that allows only reading).
+- **`code` never asks a model and never runs the code.** What it knows of a language is data (`--patterns`);
+  nothing about a customer, site or platform goes in `lorewell.py`.
 - **Output is bounded.** Every lookup command prints a short, paged answer; nothing dumps a whole table.
 - **build never runs an operation.** For `--tool`, only help requests run (`safe_help` decides, in plain
   code, never the model), always without stdin. Keep it that way.
@@ -39,4 +41,4 @@
   agent uses; `install` goes to the agent that's here (hobkin first, then Claude Code) unless told. Nothing in a
   lore or the lookup side may need hobkin.
 - GitHub: `frank-lynam/lorewell` (remote `origin` uses the `github-lorewell` SSH alias). Commit and push
-  finished work. PyPI name `lorewell`: don't publish without asking.
+  finished work. PyPI name `lorewell`; calendar versions (`YYYY.M.D`, then `.1`).

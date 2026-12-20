@@ -264,6 +264,28 @@ lore.py ws deploy src/PeopleCode/JOB.EMPLID.FieldChange.pcode --compile
 - **The skill knows:** a lore with operations adds a section to its `SKILL.md` saying how to pull, validate and
   deploy, and to bring a conflict to a person rather than force it.
 
+## A lore of your own code
+
+`lorewell code ROOT` makes a lore of a code base itself, mechanically (no model, seconds), so an agent writing
+code for it looks first at how this code already does it, and matches it. That matters most where the model
+knows the language least: a team's PeopleCode, a house DSL.
+
+```sh
+lorewell code ~/src/app -o app-code.lore.db                          # Python (ast) and JavaScript built in
+lorewell code ws/src --patterns peoplecode.json --name hr -o hr-code.lore.db   # any language: patterns are data
+lorewell install hr-code.lore.db
+```
+
+- **Every definition** is a symbol: its signature, the comment or docstring above it, its body, where it is,
+  and who refers to it. A file with no definitions (a database object: one per file) is a symbol itself,
+  kind `object`, named by its file.
+- **Its tests** become examples of what they run (`examples --symbol NAME`).
+- **Idioms:** what the code calls but doesn't define (the language's built-ins, the platform's API), ranked by
+  use, with three real examples each: `show idioms`, `examples --symbol SQLExec`. The team's way, counted.
+- **History** per file: git when it's a repo, else a workspace's pull record, else `--history "CMD {path}"`.
+- **Patterns** for other languages: `{".ext": [{"kind": "function", "re": "...(?P<name>\\w+)..."}]}`, one
+  regex per kind of definition (see the [runbook](docs/RUNBOOK.md) for PeopleCode's).
+
 ## Living lores: what agents learn, kept as they go
 
 A built lore is reference: read-only, rebuilt from its source. A **living lore** is the other kind: a file of
@@ -380,6 +402,7 @@ python3 -m unittest discover -v tests
 ## Releasing
 
 Releases go to PyPI from GitHub Actions with Trusted Publishing (no token stored), the same way as hobkin:
-bump `__version__` in `lorewell.py`, commit and push, then publish a GitHub release tagged `vX.Y.Z` to match.
+bump `__version__` in `lorewell.py` (calendar versions: `YYYY.M.D`, then `.1`, `.2` for more that day), commit
+and push, then publish a GitHub release tagged `vYYYY.M.D` to match.
 The workflow tests on Python 3.9, 3.12 and 3.14, checks the tag, builds and uploads. Running it by hand
 (Actions → Publish → Run workflow) goes to TestPyPI instead.
